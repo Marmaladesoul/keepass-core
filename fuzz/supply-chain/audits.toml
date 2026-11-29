@@ -13,6 +13,12 @@ criteria = "safe-to-deploy"
 delta = "0.11.0 -> 0.11.1"
 notes = "Published package diff reviewed by two independent reviewers; matches upstream RustCrypto/AEADs at the release commit, trusted publishing. Tag comparison moves from subtle to ctutils and stays constant-time over equal-length slices; adds an opt-in zeroize feature. No unsafe, I/O or new crates in the tree."
 
+[[audits.libfuzzer-sys]]
+who = "Marmalade Soul"
+criteria = "safe-to-run"
+delta = "0.4.12 -> 0.4.13"
+notes = "Published package diff reviewed by two independent reviewers; matches upstream rust-fuzz/libfuzzer at the 0.4.13 tag. Docs-only release: build.rs and the vendored libFuzzer sources are unchanged; no code, unsafe or dependency changes."
+
 [[audits.sha2]]
 who = "Marmalade Soul"
 criteria = "safe-to-deploy"
