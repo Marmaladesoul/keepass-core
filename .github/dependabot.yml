@@ -80,3 +80,10 @@ updates:
     # the wait. See SUPPLY_CHAIN.md.
     cooldown:
       default-days: 14
+    ignore:
+      # dtolnay/rust-toolchain publishes one branch per toolchain (stable,
+      # nightly, master needing an explicit `toolchain:`), so a pin's SHA
+      # selects the toolchain, not a release. Dependabot treats them as one
+      # line and moves every pin to the newest branch tip, which turns the
+      # fuzz job's nightly pin into stable. Re-pin it by hand, per branch.
+      - dependency-name: "dtolnay/rust-toolchain"
