@@ -13,6 +13,12 @@ criteria = "safe-to-deploy"
 delta = "0.11.0 -> 0.11.1"
 notes = "Published package diff reviewed by two independent reviewers; matches upstream RustCrypto/AEADs at the release commit, trusted publishing. Tag comparison moves from subtle to ctutils and stays constant-time over equal-length slices; adds an opt-in zeroize feature. No unsafe, I/O or new crates in the tree."
 
+[[audits.chrono]]
+who = "Marmalade Soul"
+criteria = "safe-to-run"
+delta = "0.4.44 -> 0.4.45"
+notes = "Published package diff reviewed; matches upstream chronotope/chrono at the v0.4.45 tag, same publisher. POSIX TZ offset parser now rejects hour 24; Android-only tzdata path lookup gains the APEX location. No build script, proc-macro, unsafe, FFI or dependency changes."
+
 [[audits.sha2]]
 who = "Marmalade Soul"
 criteria = "safe-to-deploy"
