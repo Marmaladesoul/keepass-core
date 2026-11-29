@@ -18,3 +18,15 @@ who = "Marmalade Soul"
 criteria = "safe-to-deploy"
 delta = "0.11.0 -> 0.11.1"
 notes = "Published package diff reviewed by two independent reviewers; matches upstream RustCrypto/hashes at the release commit, trusted publishing. Backends refactored to safe target_feature fns with bounds-checked loads; round constants and IVs unchanged; runtime feature detection unchanged. No build script, I/O or new dependencies."
+
+[[audits.thiserror]]
+who = "Marmalade Soul"
+criteria = "safe-to-deploy"
+delta = "2.0.19 -> 2.0.21"
+notes = "Published package diff reviewed by two independent reviewers; both packages match upstream dtolnay/thiserror at the 2.0.21 tag, same publisher. build.rs unchanged; proc-macro change is token classification for turbofish in format args plus a clippy allow on generated From impls. No unsafe, I/O or dependency changes."
+
+[[audits.thiserror-impl]]
+who = "Marmalade Soul"
+criteria = "safe-to-deploy"
+delta = "2.0.19 -> 2.0.21"
+notes = "Published package diff reviewed by two independent reviewers; both packages match upstream dtolnay/thiserror at the 2.0.21 tag, same publisher. build.rs unchanged; proc-macro change is token classification for turbofish in format args plus a clippy allow on generated From impls. No unsafe, I/O or dependency changes."
