@@ -56,6 +56,7 @@ use crate::model::{
 };
 use crate::protector::{FieldProtector, ProtectorError, SessionKey, open_with_key, seal_with_key};
 use crate::secret::{CompositeKey, TransformedKey};
+use crate::xml::decoder::decode_vault_checking_meta;
 use crate::xml::{
     decode_vault_with_cipher, encode_vault_kdbx3_with_cipher_and_header_hash,
     encode_vault_with_cipher,
@@ -360,11 +361,16 @@ impl Kdbx<HeaderRead> {
     ///
     /// Runs the full KDBX decryption pipeline:
     ///
-    /// 1. Derive the transformed key via the KDF (AES-KDF on KDBX3,
+    /// 1. KDBX4 only: verify the unkeyed header SHA-256, before any
+    ///    header field drives key derivation. This catches accidental
+    ///    damage cheaply; a deliberately crafted header can carry a
+    ///    recomputed hash, so the KDF parameter ceilings are what bound
+    ///    its cost, and the keyed HMAC in step 3 is what rejects it.
+    /// 2. Derive the transformed key via the KDF (AES-KDF on KDBX3,
     ///    Argon2d/Argon2id on KDBX4).
-    /// 2. Derive the cipher key (and, on KDBX4, the HMAC base key).
-    /// 3. KDBX4 only: verify the header SHA-256 and HMAC-SHA-256 tags
-    ///    against the caller's key.
+    /// 3. Derive the cipher key (and, on KDBX4, the HMAC base key).
+    ///    KDBX4 only: verify the header HMAC-SHA-256 tag against the
+    ///    caller's key.
     /// 4. Assemble the ciphertext — from the HMAC-block stream (KDBX4)
     ///    or directly from the raw payload (KDBX3).
     /// 5. Decrypt with the outer cipher (AES-256-CBC and ChaCha20 are
@@ -378,21 +384,46 @@ impl Kdbx<HeaderRead> {
     /// 9. Decode the inner XML into a typed [`Vault`], decrypting
     ///    protected values against the inner-stream cipher in document
     ///    order.
+    ///    KDBX3: as soon as `<Meta>` has been read, and so before any
+    ///    protected value is decrypted, check its `<HeaderHash>` (when
+    ///    present) against the SHA-256 of the outer header.
     ///
     /// # Errors
     ///
     /// Returns [`Error::Crypto`] on any key-stage failure (wrong
-    /// password, tampered payload, HMAC mismatch, bad padding, inner-
-    /// stream cipher construction failure). Returns [`Error::Format`]
-    /// on structural failures (malformed block stream, malformed inner
-    /// header, unsupported cipher). Returns [`Error::Xml`] on
-    /// malformed inner XML.
+    /// password, tampered payload, KDBX4 header-HMAC mismatch, bad
+    /// padding, inner-stream cipher construction failure). Returns
+    /// [`Error::Format`] on structural failures (malformed KDBX4 block stream,
+    /// malformed inner header, unsupported cipher), and with
+    /// [`FormatError::HeaderHashMismatch`] when a KDBX4 outer header does
+    /// not match its stored SHA-256. Returns [`Error::Xml`] on malformed
+    /// inner XML. On KDBX3, a `<Meta><HeaderHash>` that does not match
+    /// the outer header is reported as [`CryptoError::Decrypt`], like a
+    /// wrong key: its verdict exists only once the key has decrypted the
+    /// payload, so a distinct variant would confirm the key was right.
     ///
     /// The crypto vs format split follows the error-collapse discipline
     /// from §4.8.7 of the design doc: we deliberately do **not**
     /// distinguish "wrong key" from "corrupt ciphertext" — both surface
     /// as a generic decryption failure, so an attacker cannot learn
-    /// anything about the key from the error variant alone.
+    /// anything about the key from the error variant alone. The KDBX4
+    /// header SHA-256 is reported separately because it is computed
+    /// without the key: it fails identically for every credential, so
+    /// naming it reveals nothing about the key, and it tells callers
+    /// the file is damaged rather than the credential wrong. The keyed
+    /// header HMAC stays collapsed into [`CryptoError::Decrypt`].
+    ///
+    /// On KDBX3, every failure from the outer decrypt through
+    /// hashed-block-stream verification — padding, the stream-start
+    /// sentinel, and a malformed, truncated or hash-mismatched block
+    /// stream, or one with bytes after its terminator (the stream must
+    /// end exactly there) — is reported as [`CryptoError::Decrypt`].
+    /// KDBX3 carries no keyed MAC, so it cannot tell a damaged payload
+    /// from a wrong key without creating an oracle: a distinct variant
+    /// would reveal whether a doctored ciphertext decrypted to valid
+    /// padding. Only once the block stream's per-block SHA-256 has
+    /// verified do later failures (decompression, XML) keep their own
+    /// variants.
     ///
     /// # Threat-model note: KDBX3 outer headers are unauthenticated
     ///
@@ -403,13 +434,21 @@ impl Kdbx<HeaderRead> {
     /// a file in place can mount a chosen-IV / chosen-seed attack
     /// against the AES-256-CBC ciphertext, and only the encrypted
     /// stream-start-bytes sentinel detects tampering after a successful
-    /// decrypt. The KDF-parameter caps applied here (AES-KDF rounds,
-    /// Argon2 memory / iterations / parallelism) blunt the DoS shape of
-    /// a hostile header, but the format itself cannot be made
-    /// confidentiality-secure against an adversary with file-substitute
-    /// power. Prefer **KDBX4** for any threat model that includes
-    /// adversarially-crafted files; KDBX4's `HeaderHmac` is verified
-    /// before any payload decryption begins.
+    /// decrypt. KDBX 3.1 writers also store the header's SHA-256 inside
+    /// the encrypted payload as `<Meta><HeaderHash>`; it is verified
+    /// before any protected value is decrypted, so a header altered in a
+    /// way that still decrypts (the inner-stream key or algorithm, say)
+    /// is refused as [`CryptoError::Decrypt`]. KDBX 3.0 has no such
+    /// element, and a file without it is accepted, as KeePass 2.x
+    /// accepts it: there the inner-stream key and algorithm stay
+    /// unauthenticated, and protected values are decrypted against
+    /// whatever the header says. The KDF-parameter caps applied here
+    /// (AES-KDF rounds, Argon2 memory / iterations / parallelism) blunt
+    /// the DoS shape of a hostile header, but the format itself cannot
+    /// be made confidentiality-secure against an adversary with
+    /// file-substitute power. Prefer **KDBX4** for any threat model that
+    /// includes adversarially-crafted files; KDBX4's `HeaderHmac` is
+    /// verified before any payload decryption begins.
     pub fn unlock(self, composite: &CompositeKey) -> Result<Kdbx<Unlocked>, Error> {
         self.unlock_with_clock(composite, Box::new(SystemClock))
     }
@@ -1965,6 +2004,50 @@ impl Kdbx<Unlocked> {
 // Unlock pipeline — all the crypto wiring lives here, off the public impl.
 // ---------------------------------------------------------------------------
 
+/// Length of the unkeyed SHA-256 stored straight after a KDBX4 outer header.
+const KDBX4_HEADER_HASH_LEN: usize = 32;
+/// Length of the keyed header HMAC-SHA-256 tag that follows the hash.
+const KDBX4_HEADER_HMAC_LEN: usize = 32;
+/// The hash plus the HMAC tag: the minimum KDBX4 payload before the block stream.
+const KDBX4_HEADER_TRAILER_LEN: usize = KDBX4_HEADER_HASH_LEN + KDBX4_HEADER_HMAC_LEN;
+
+/// Check a KDBX3 `<Meta><HeaderHash>` (base64 of the SHA-256 of the
+/// outer header, as written by KDBX 3.1 writers) against the header
+/// actually read.
+///
+/// An absent or empty element passes: KDBX 3.0 has no such element and
+/// KeePass 2.x skips the check when it is missing, so this does too. A
+/// present one must decode to exactly the header's SHA-256 (compared in
+/// constant time); anything else — a different digest, bad base64, the
+/// wrong length — fails.
+///
+/// A failure is reported as [`CryptoError::Decrypt`], collapsed with a
+/// wrong key, rather than as a header-damage variant like the KDBX4
+/// header hash. The KDBX4 hash is checked before any key work and gives
+/// the same verdict for every credential. This one lives inside the
+/// encrypted payload, so its verdict is reachable only after the key
+/// has decrypted the payload and the block stream has verified: a
+/// distinct variant would tell whoever sees the error that the key was
+/// right and the header altered, which is the wrong-key distinction the
+/// collapse rule withholds. Its verdict depends only on the header
+/// bytes, never on any protected value, so it cannot itself become a
+/// plaintext oracle whichever variant it used; collapsing is about the
+/// key.
+fn verify_kdbx3_xml_header_hash(header_bytes: &[u8], stored_b64: &str) -> Result<(), Error> {
+    let stored_b64 = stored_b64.trim();
+    if stored_b64.is_empty() {
+        return Ok(());
+    }
+    let declared: Option<[u8; 32]> = BASE64
+        .decode(stored_b64)
+        .ok()
+        .and_then(|digest| digest.try_into().ok());
+    match declared {
+        Some(digest) if verify_header_hash(header_bytes, &digest).is_ok() => Ok(()),
+        _ => Err(CryptoError::Decrypt.into()),
+    }
+}
+
 // The pipeline is intentionally a single linear function: breaking it up by
 // version or stage tends to spread error-handling across helpers that each
 // know only a slice of the context, which makes error-collapse discipline
@@ -1977,6 +2060,38 @@ fn do_unlock(
     composite: &CompositeKey,
 ) -> Result<Unlocked, Error> {
     let header = &header_state.header;
+    let header_bytes = &bytes[..header_state.header_end];
+    let payload = &bytes[header_state.header_end..];
+
+    // --- KDBX4: verify the unkeyed header hash before any key work --------
+    // Layout: [32-byte header SHA-256][32-byte header HMAC][HMAC blocks].
+    // The hash needs no key, so it runs before anything interprets the
+    // header's fields — in particular before the KDF, so accidental
+    // damage (including to the KDF parameters) fails cheaply. It is no
+    // defence against deliberate tampering: anyone can recompute an
+    // unkeyed hash. The parse-time KDF parameter ceilings are what bound
+    // the cost of a crafted header; the keyed HMAC below rejects it.
+    // Its verdict is the same for every credential, so a mismatch is
+    // reported as header damage rather than collapsed with a wrong key
+    // (see `From<HeaderAuthError> for Error`).
+    let kdbx4_framing = match header.version() {
+        Version::V4 => {
+            if payload.len() < KDBX4_HEADER_TRAILER_LEN {
+                return Err(FormatError::Truncated {
+                    needed: KDBX4_HEADER_TRAILER_LEN,
+                    got: payload.len(),
+                }
+                .into());
+            }
+            let (header_hash, rest) = payload.split_at(KDBX4_HEADER_HASH_LEN);
+            verify_header_hash(
+                header_bytes,
+                header_hash.try_into().expect("split_at guarantees 32"),
+            )?;
+            Some(rest.split_at(KDBX4_HEADER_HMAC_LEN))
+        }
+        Version::V3 => None,
+    };
 
     // Twofish-CBC is deliberately deferred — no fixture in the current
     // corpus uses it and the RustCrypto ecosystem's Twofish crate is less
@@ -2004,39 +2119,20 @@ fn do_unlock(
         derive_transformed_key(composite, &kdf_params).map_err(|_| CryptoError::Kdf)?;
     let cipher_key = derive_cipher_key(&header.master_seed, &transformed);
 
-    // --- Assemble ciphertext + verify integrity ---------------------------
-    let header_bytes = &bytes[..header_state.header_end];
-    let payload = &bytes[header_state.header_end..];
-
-    let ciphertext: Vec<u8> = match header.version() {
-        Version::V4 => {
-            // Layout: [32-byte header SHA-256][32-byte header HMAC][HMAC blocks].
-            if payload.len() < 64 {
-                return Err(FormatError::Truncated {
-                    needed: 64,
-                    got: payload.len(),
-                }
-                .into());
-            }
-            let (header_hash, rest) = payload.split_at(32);
-            let (header_hmac, blocks) = rest.split_at(32);
-
+    // --- Assemble ciphertext + verify keyed integrity ---------------------
+    let ciphertext: Vec<u8> = match kdbx4_framing {
+        Some((header_hmac, blocks)) => {
+            // Keyed: a mismatch collapses with a wrong key.
             let hmac_base = derive_hmac_base_key(&header.master_seed, &transformed);
-            verify_header_hash(
-                header_bytes,
-                header_hash.try_into().expect("split_at guarantees 32"),
-            )
-            .map_err(|_| CryptoError::Decrypt)?;
             verify_header_hmac(
                 header_bytes,
                 header_hmac.try_into().expect("split_at guarantees 32"),
                 &hmac_base,
-            )
-            .map_err(|_| CryptoError::Decrypt)?;
+            )?;
 
             read_hmac_block_stream(blocks, &hmac_base).map_err(FormatError::from)?
         }
-        Version::V3 => payload.to_vec(),
+        None => payload.to_vec(),
     };
 
     // --- Outer-cipher decrypt ---------------------------------------------
@@ -2074,7 +2170,19 @@ fn do_unlock(
                 if got_sentinel.ct_eq(&stream_start_bytes.0).unwrap_u8() == 0 {
                     return Err(CryptoError::Decrypt.into());
                 }
-                let framed = read_hashed_block_stream(rest).map_err(FormatError::from)?;
+                // KDBX3 has no keyed MAC: until the hashed-block stream's
+                // per-block SHA-256 verifies (over plaintext a holder of a
+                // copy of the file cannot know), nothing proves the payload
+                // is intact. A distinct error here would tell an attacker
+                // that a doctored ciphertext decrypted to valid PKCS7
+                // padding — a CBC padding oracle that recovers the payload
+                // without the key. So every failure up to this point
+                // collapses into `Decrypt`, the same as a wrong key. (The
+                // guarantee is about the error variant, not timing: an
+                // unpad failure still returns before the sentinel and the
+                // block-stream hashes, a gap the full KDF on every unlock
+                // dwarfs.)
+                let framed = read_hashed_block_stream(rest).map_err(|_| CryptoError::Decrypt)?;
                 let decompressed = decompress(header.compression, &framed)
                     .map_err(|_| FormatError::MalformedHeader("payload failed to decompress"))?;
                 // KDBX3 quirk: the inner-stream key on disk is hashed with
@@ -2129,9 +2237,20 @@ fn do_unlock(
         };
 
     // --- Inner-stream cipher + XML decode (KDBX3) --------------------------
+    // The outer header is unauthenticated, and it supplies the inner-stream
+    // key and algorithm. KDBX 3.1 vouches for it from inside the payload
+    // with `<Meta><HeaderHash>`, checked the moment `<Meta>` has been read
+    // and so before any protected value in `<Root>` is decrypted. Checking
+    // later would let the outcome depend on protected plaintext decrypted
+    // under an unverified inner-stream key. The document order is the writer's —
+    // the XML sits inside the verified hashed-block stream, so it cannot be
+    // rearranged without the key — and every known writer puts `<Meta>`
+    // first.
     let mut cipher = InnerStreamCipher::new(inner_stream_algorithm, &inner_stream_key)
         .map_err(|_| CryptoError::Decrypt)?;
-    let vault = decode_vault_with_cipher(&xml_bytes, &mut cipher)?;
+    let vault = decode_vault_checking_meta(&xml_bytes, &mut cipher, |meta| {
+        verify_kdbx3_xml_header_hash(header_bytes, &meta.header_hash)
+    })?;
     // `vault.binaries` is already populated from `<Meta><Binaries>` by the
     // decoder. The KDBX4 arm above assigned the inner-header binaries to
     // its own short-circuited return; on this V3 path the local `binaries`
@@ -2595,6 +2714,30 @@ fn do_save_v3(signature: FileSignature, state: &Unlocked, vault: &Vault) -> Resu
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn kdbx3_xml_header_hash_accepts_absent_or_matching_and_refuses_the_rest() {
+        let header = b"a KDBX3 outer header";
+        let good = BASE64.encode(compute_header_hash(header));
+        let other = BASE64.encode(compute_header_hash(b"a different header"));
+        let short = BASE64.encode(&compute_header_hash(header)[..31]);
+
+        for accepted in ["", "  \n", good.as_str(), &format!(" {good}\n")] {
+            assert!(
+                verify_kdbx3_xml_header_hash(header, accepted).is_ok(),
+                "{accepted:?} should pass"
+            );
+        }
+        for refused in [other.as_str(), short.as_str(), "not base64!"] {
+            assert!(
+                matches!(
+                    verify_kdbx3_xml_header_hash(header, refused),
+                    Err(Error::Crypto(CryptoError::Decrypt))
+                ),
+                "{refused:?} should be refused as Decrypt"
+            );
+        }
+    }
 
     /// Build a minimal "just signature, no header fields" byte sequence that
     /// is enough to pass [`Kdbx::open_from_bytes`] but would fail
