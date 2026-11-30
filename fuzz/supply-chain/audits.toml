@@ -13,8 +13,32 @@ criteria = "safe-to-deploy"
 delta = "0.11.0 -> 0.11.1"
 notes = "Published package diff reviewed by two independent reviewers; matches upstream RustCrypto/AEADs at the release commit, trusted publishing. Tag comparison moves from subtle to ctutils and stays constant-time over equal-length slices; adds an opt-in zeroize feature. No unsafe, I/O or new crates in the tree."
 
+[[audits.chrono]]
+who = "Marmalade Soul"
+criteria = "safe-to-run"
+delta = "0.4.44 -> 0.4.45"
+notes = "Published package diff reviewed; matches upstream chronotope/chrono at the v0.4.45 tag, same publisher. POSIX TZ offset parser now rejects hour 24; Android-only tzdata path lookup gains the APEX location. No build script, proc-macro, unsafe, FFI or dependency changes."
+
+[[audits.libfuzzer-sys]]
+who = "Marmalade Soul"
+criteria = "safe-to-run"
+delta = "0.4.12 -> 0.4.13"
+notes = "Published package diff reviewed by two independent reviewers; matches upstream rust-fuzz/libfuzzer at the 0.4.13 tag. Docs-only release: build.rs and the vendored libFuzzer sources are unchanged; no code, unsafe or dependency changes."
+
 [[audits.sha2]]
 who = "Marmalade Soul"
 criteria = "safe-to-deploy"
 delta = "0.11.0 -> 0.11.1"
 notes = "Published package diff reviewed by two independent reviewers; matches upstream RustCrypto/hashes at the release commit, trusted publishing. Backends refactored to safe target_feature fns with bounds-checked loads; round constants and IVs unchanged; runtime feature detection unchanged. No build script, I/O or new dependencies."
+
+[[audits.thiserror]]
+who = "Marmalade Soul"
+criteria = "safe-to-run"
+delta = "2.0.19 -> 2.0.21"
+notes = "Published package diff reviewed by two independent reviewers; both packages match upstream dtolnay/thiserror at the 2.0.21 tag, same publisher. build.rs unchanged; proc-macro change is token classification for turbofish in format args plus a clippy allow on generated From impls. No unsafe, I/O or dependency changes."
+
+[[audits.thiserror-impl]]
+who = "Marmalade Soul"
+criteria = "safe-to-run"
+delta = "2.0.19 -> 2.0.21"
+notes = "Published package diff reviewed by two independent reviewers; both packages match upstream dtolnay/thiserror at the 2.0.21 tag, same publisher. build.rs unchanged; proc-macro change is token classification for turbofish in format args plus a clippy allow on generated From impls. No unsafe, I/O or dependency changes."
