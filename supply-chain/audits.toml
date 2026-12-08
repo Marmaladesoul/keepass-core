@@ -19,11 +19,41 @@ criteria = "safe-to-deploy"
 delta = "0.4.44 -> 0.4.45"
 notes = "Published package diff reviewed; matches upstream chronotope/chrono at the v0.4.45 tag, same publisher. POSIX TZ offset parser now rejects hour 24; Android-only tzdata path lookup gains the APEX location. No build script, proc-macro, unsafe, FFI or dependency changes."
 
+[[audits.pin-project-lite]]
+who = "Marmalade Soul"
+criteria = "safe-to-deploy"
+delta = "0.2.17 -> 0.2.19"
+notes = "Published package diff reviewed (fast lane: every earlier release is yanked upstream for a pin_project! soundness fix). 0.2.19 only tightens macro input parsing: it rejects project_replace with PinnedDrop, a hand-written Drop alongside a cfg-disabled or wrong-type PinnedDrop, non-Unpin !X, and Drop on unsized types. The only new emitted unsafe is a method-less marker trait impl, plus safe compile-time checks. No build script, I/O or runtime dependencies; matches tag v0.2.19, trusted-published from taiki-e/pin-project-lite."
+
+[[audits.serde]]
+who = "Marmalade Soul"
+criteria = "safe-to-deploy"
+delta = "1.0.229 -> 1.0.228"
+notes = "Two independent reviews of the published diff, read as 1.0.228 being the new code (1.0.229 was yanked upstream over an MSRV/resolver mismatch). The delta reverts the syn 3 port: syn 3 to 2 API renames, equivalent derive codegen refactors, and the build.rs MSRV cfg threshold moving from 71 to 61. No new unsafe, build-time I/O, process, network or opaque content; sources byte-identical to upstream tag v1.0.228 (a866b336), same publisher."
+
+[[audits.serde_core]]
+who = "Marmalade Soul"
+criteria = "safe-to-deploy"
+delta = "1.0.229 -> 1.0.228"
+notes = "Two independent reviews of the published diff, read as 1.0.228 being the new code (1.0.229 was yanked upstream over an MSRV/resolver mismatch). The delta reverts the syn 3 port: syn 3 to 2 API renames, equivalent derive codegen refactors, and the build.rs MSRV cfg threshold moving from 71 to 61. No new unsafe, build-time I/O, process, network or opaque content; sources byte-identical to upstream tag v1.0.228 (a866b336), same publisher."
+
+[[audits.serde_derive]]
+who = "Marmalade Soul"
+criteria = "safe-to-deploy"
+delta = "1.0.229 -> 1.0.228"
+notes = "Two independent reviews of the published diff, read as 1.0.228 being the new code (1.0.229 was yanked upstream over an MSRV/resolver mismatch). The delta reverts the syn 3 port: syn 3 to 2 API renames, equivalent derive codegen refactors, and the build.rs MSRV cfg threshold moving from 71 to 61. No new unsafe, build-time I/O, process, network or opaque content; sources byte-identical to upstream tag v1.0.228 (a866b336), same publisher."
+
 [[audits.serde_json]]
 who = "Marmalade Soul"
 criteria = "safe-to-deploy"
 delta = "1.0.150 -> 1.0.154"
 notes = "Published package diff reviewed; matches upstream serde-rs/json at the v1.0.154 tag, same publisher. build.rs unchanged. Adds opt-in unsafe RawValue::from_string_unchecked over the existing from_owned cast; error positions, as_f32 overflow and arbitrary_precision -0 fixes; optional foldhash only for no-std preserve_order. No I/O or new default dependencies."
+
+[[audits.serde_json]]
+who = "Marmalade Soul"
+criteria = "safe-to-deploy"
+delta = "1.0.154 -> 1.0.157"
+notes = "Published package diff reviewed by two independent reviewers; full diff of src/, build.rs and the manifest read. Published crate contents are byte-identical to upstream tag v1.0.157 (fb0e0849) apart from cargo's normal manifest rewrite; publisher unchanged. Delta fixes RUSTSEC-2026-0649 and RUSTSEC-2026-0650 by validating RawValue contents in the deserialisation visitors with an iterative, non-recursive checker and rejecting nested RawValue tokens; also fixes an invalid-UTF-8 &str in map-key bool deserialisation. No new dependencies or features and no net new unsafe (existing transmutes and from_utf8_unchecked are only renamed or moved); the Value Display buffering was checked for bounds and UTF-8 validity. build.rs now writes two small generated source files into OUT_DIR only; no network, process or other filesystem access. (Recorded first in the keys-core supply-chain store.)"
 
 [[audits.sha2]]
 who = "Marmalade Soul"

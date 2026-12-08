@@ -25,6 +25,12 @@ criteria = "safe-to-run"
 delta = "0.4.12 -> 0.4.13"
 notes = "Published package diff reviewed by two independent reviewers; matches upstream rust-fuzz/libfuzzer at the 0.4.13 tag. Docs-only release: build.rs and the vendored libFuzzer sources are unchanged; no code, unsafe or dependency changes."
 
+[[audits.pin-project-lite]]
+who = "Marmalade Soul"
+criteria = "safe-to-run"
+delta = "0.2.17 -> 0.2.19"
+notes = "Published package diff reviewed (fast lane: every earlier release is yanked upstream for a pin_project! soundness fix). 0.2.19 only tightens macro input parsing: it rejects project_replace with PinnedDrop, a hand-written Drop alongside a cfg-disabled or wrong-type PinnedDrop, non-Unpin !X, and Drop on unsized types. The only new emitted unsafe is a method-less marker trait impl, plus safe compile-time checks. No build script, I/O or runtime dependencies; matches tag v0.2.19, trusted-published from taiki-e/pin-project-lite."
+
 [[audits.sha2]]
 who = "Marmalade Soul"
 criteria = "safe-to-deploy"
