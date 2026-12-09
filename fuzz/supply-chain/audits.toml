@@ -19,11 +19,23 @@ criteria = "safe-to-run"
 delta = "0.4.44 -> 0.4.45"
 notes = "Published package diff reviewed; matches upstream chronotope/chrono at the v0.4.45 tag, same publisher. POSIX TZ offset parser now rejects hour 24; Android-only tzdata path lookup gains the APEX location. No build script, proc-macro, unsafe, FFI or dependency changes."
 
+[[audits.flate2]]
+who = "Marmalade Soul"
+criteria = "safe-to-run"
+delta = "1.1.9 -> 1.1.11"
+notes = "Published package diff reviewed by two independent reviewers; byte-identical to upstream tag v1.1.11 (cd06529), released through the project's crates.io trusted-publishing workflow. no_std refactor in safe code, cloudflare backend removed, no net new unsafe, build script or I/O. Default features still compile only miniz_oxide and crc32fast: the new runtime_detection default only enables zlib-rs?/std weakly, so zlib-rs is locked but not built. The gzip read path now rejects a truncated deflate stream with UnexpectedEof one step earlier; header, CRC and trailing-data handling are unchanged."
+
 [[audits.libfuzzer-sys]]
 who = "Marmalade Soul"
 criteria = "safe-to-run"
 delta = "0.4.12 -> 0.4.13"
 notes = "Published package diff reviewed by two independent reviewers; matches upstream rust-fuzz/libfuzzer at the 0.4.13 tag. Docs-only release: build.rs and the vendored libFuzzer sources are unchanged; no code, unsafe or dependency changes."
+
+[[audits.miniz_oxide]]
+who = "Marmalade Soul"
+criteria = "safe-to-run"
+delta = "0.8.9 -> 0.9.1"
+notes = "Published package diff reviewed by two independent reviewers; sources identical to upstream commit 4e582392 (release commit, same publisher). forbid(unsafe_code) retained; no build script, FFI, I/O or new dependencies. Inflate only gets stricter: Huffman table validation now matches zlib's rules, and a new bounds-checked output limit leaves the default path unchanged. Six public enums become non_exhaustive (the breaking change). Compression-side flush and window changes are safe Rust; the changed distance-extra table matches RFC 1951."
 
 [[audits.pin-project-lite]]
 who = "Marmalade Soul"
@@ -49,8 +61,20 @@ criteria = "safe-to-run"
 delta = "2.0.19 -> 2.0.21"
 notes = "Published package diff reviewed by two independent reviewers; both packages match upstream dtolnay/thiserror at the 2.0.21 tag, same publisher. build.rs unchanged; proc-macro change is token classification for turbofish in format args plus a clippy allow on generated From impls. No unsafe, I/O or dependency changes."
 
+[[audits.winnow]]
+who = "Marmalade Soul"
+criteria = "safe-to-run"
+delta = "1.0.3 -> 1.0.5"
+notes = "Published package diff reviewed by two independent reviewers; sources byte-identical to upstream tag v1.0.5 (21b3ab2), sole long-standing publisher. Mechanical Self/lint/doc refactors plus two additive changes (seq! widened to 32 fields, HexUint for usize). No new unsafe, dependencies, features, build script or I/O; binary le_* parsers, token::take, the &[u8] stream and ErrMode/ContextError backtrack behaviour are unchanged."
+
 [[audits.zeroize]]
 who = "Marmalade Soul"
 criteria = "safe-to-run"
 delta = "1.9.1 -> 1.9.2"
 notes = "Two independent reviews of the published diff (recorded first in the keys-core supply-chain store): slice and raw-byte wipes move from per-element volatile writes to a bulk fill followed by the unchanged non-pure asm! optimisation barrier (chunked volatile fallback on non-asm targets); array, scalar and initialised Vec element wipes unchanged; new unsafe in bulk.rs is sound; no build.rs; matches upstream tag zeroize-v1.9.2."
+
+[[audits.zlib-rs]]
+who = "Marmalade Soul"
+criteria = "safe-to-run"
+delta = "0.6.3 -> 0.6.9"
+notes = "Published package diff reviewed by two independent reviewers; sources byte-identical to upstream tag v0.6.9 (a80e353), same publisher. New and changed unsafe, asm (now pure/nomem) and SIMD paths are feature- and CPU-detection-gated and in bounds; inflate changes are hardening (inflateSync shift fix, wrapping totals, Adler/CRC overflow and out-of-bounds fixes). Known regression, memory-safe: a zlib header with CINFO above 7 panics instead of returning DataError when inflate takes the window size from the header (window_bits 0), fixed upstream after 0.6.9; callers passing an explicit 9-15 window cannot reach it."
