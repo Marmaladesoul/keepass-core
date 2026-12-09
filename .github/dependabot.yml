@@ -68,6 +68,13 @@ updates:
       # (rust-version in Cargo.toml). Release this with a minimum-Rust bump.
       - dependency-name: "uuid"
         versions: ["> 1.23"]
+      # proptest 1.12 (test-only) moves to bit-set 0.11 / bit-vec 0.10,
+      # whose optional borsh support adds 16 crates to Cargo.lock, 11 of
+      # which never compile but would each need a cargo-vet review. 1.11
+      # covers what the property tests use; move it by hand when there's
+      # a reason to (an advisory, a toolchain change, a needed feature).
+      - dependency-name: "proptest"
+        versions: [">= 1.12"]
 
   - package-ecosystem: github-actions
     directory: "/"
