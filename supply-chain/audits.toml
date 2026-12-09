@@ -72,3 +72,9 @@ who = "Marmalade Soul"
 criteria = "safe-to-deploy"
 delta = "2.0.19 -> 2.0.21"
 notes = "Published package diff reviewed by two independent reviewers; both packages match upstream dtolnay/thiserror at the 2.0.21 tag, same publisher. build.rs unchanged; proc-macro change is token classification for turbofish in format args plus a clippy allow on generated From impls. No unsafe, I/O or dependency changes."
+
+[[audits.zeroize]]
+who = "Marmalade Soul"
+criteria = "safe-to-deploy"
+delta = "1.9.1 -> 1.9.2"
+notes = "Two independent reviews of the published diff (recorded first in the keys-core supply-chain store): slice and raw-byte wipes move from per-element volatile writes to a bulk fill followed by the unchanged non-pure asm! optimisation barrier (chunked volatile fallback on non-asm targets); array, scalar and initialised Vec element wipes unchanged; new unsafe in bulk.rs is sound; no build.rs; matches upstream tag zeroize-v1.9.2."
