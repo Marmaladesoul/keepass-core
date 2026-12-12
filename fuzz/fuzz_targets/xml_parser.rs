@@ -4,7 +4,9 @@
 //! every vault unlock. Exercises:
 //!
 //! - `quick-xml` event-loop handling of malformed input.
-//! - Depth-bound enforcement on `<Group>` nesting.
+//! - Depth-bound enforcement on `<Group>` nesting, and the refusal of a
+//!   `<History>` inside a history snapshot (the only other recursion).
+//! - The cap on KDBX3 `<Binary ID>` pool indices.
 //! - `unknown_xml` preservation on adversarial element ordering.
 //! - Base64 + protected-value parsing.
 //! - Timestamp / numeric value parsing in element bodies.

@@ -443,8 +443,11 @@ impl Kdbx<HeaderRead> {
     /// accepts it: there the inner-stream key and algorithm stay
     /// unauthenticated, and protected values are decrypted against
     /// whatever the header says. The KDF-parameter caps applied here
-    /// (AES-KDF rounds, Argon2 memory / iterations / parallelism) blunt
-    /// the DoS shape of a hostile header, but the format itself cannot
+    /// (AES-KDF rounds, Argon2 memory / iterations / parallelism) only
+    /// reject values the KDF implementations can't represent: a header
+    /// can still ask for minutes of work or more memory than the device
+    /// has, so a caller opening files it didn't write should judge the
+    /// cost from [`Kdbx::<HeaderRead>::header`] first. The format itself cannot
     /// be made confidentiality-secure against an adversary with
     /// file-substitute power. Prefer **KDBX4** for any threat model that
     /// includes adversarially-crafted files; KDBX4's `HeaderHmac` is
@@ -882,6 +885,15 @@ impl Kdbx<Unlocked> {
     /// it has been handed by the caller. Once the merge has run on a
     /// caller-owned clone, the caller swaps the merged vault back in via
     /// this method.
+    ///
+    /// **Not supported on a handle unlocked with a [`FieldProtector`].**
+    /// Such a handle keeps the unlock-time protected values in a side
+    /// table, matched to entries and their history by position, and
+    /// splices them back in on save. A replacement vault isn't re-wrapped
+    /// under the protector and the side table isn't rebuilt, so a save
+    /// after this call can restore the old protected values over the
+    /// replacement's, or pair them with the wrong history records. Unlock
+    /// without a protector to merge and save.
     ///
     /// **Invariants are the caller's responsibility.** The replacement
     /// must satisfy every invariant the editor methods (`add_entry`,

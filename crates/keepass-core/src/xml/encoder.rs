@@ -42,7 +42,7 @@ use crate::crypto::InnerStreamCipher;
 use crate::model::{
     AutoType, Binary, CustomDataItem, Entry, Group, KDBX_TIMESTAMP_MAX_UNIX_SECS,
     KDBX_TIMESTAMP_MIN_UNIX_SECS, MemoryProtection, Meta, UnknownElement, Vault, is_in_kdbx_range,
-    kdbx_timestamp_from_unix_secs,
+    is_kdbx_text_char, kdbx_timestamp_from_unix_secs,
 };
 
 /// Encode a [`Vault`] into a byte-for-byte legal KeePass inner XML
@@ -84,7 +84,9 @@ pub fn encode_vault(vault: &Vault) -> Result<Vec<u8>, XmlError> {
 ///
 /// Returns [`XmlError::Unencodable`] if any timestamp in the vault lies
 /// outside the range a KDBX file can hold (see
-/// [`crate::model::clamp_to_kdbx_range`]), and [`XmlError::Malformed`]
+/// [`crate::model::clamp_to_kdbx_range`]), if a history snapshot carries
+/// history of its own, or (KDBX3 only) if [`Vault::binaries`] holds more
+/// entries than a KDBX3 pool may; and [`XmlError::Malformed`]
 /// if `quick_xml` refuses to write a byte (vanishingly unlikely against
 /// an in-memory `Vec`).
 pub fn encode_vault_with_cipher(
@@ -272,6 +274,19 @@ fn write_binaries_pool<W: std::io::Write>(
     w: &mut Writer<W>,
     pool: &[Binary],
 ) -> Result<(), XmlError> {
+    // A pool entry's ID is its index, and the decoder refuses an ID
+    // above the cap, so a longer pool would write a file that can't be
+    // reopened.
+    let max_len = super::MAX_KDBX3_BINARY_POOL_ID as usize + 1;
+    if pool.len() > max_len {
+        return Err(XmlError::Unencodable {
+            element: "Binaries",
+            detail: format!(
+                "{} pool entries exceed the KDBX3 maximum of {max_len}",
+                pool.len()
+            ),
+        });
+    }
     open(w, "Binaries")?;
     for (idx, bin) in pool.iter().enumerate() {
         let id = idx.to_string();
@@ -514,6 +529,15 @@ fn write_entry<W: std::io::Write>(
     if !entry.history.is_empty() {
         open(w, "History")?;
         for snap in &entry.history {
+            // The decoder refuses a snapshot with history of its own (no
+            // KeePass writer nests history), so writing one would make a
+            // file that can't be reopened.
+            if !snap.history.is_empty() {
+                return Err(XmlError::Unencodable {
+                    element: "History",
+                    detail: "a history snapshot carries history of its own".to_owned(),
+                });
+            }
             write_entry(w, snap, cipher)?;
         }
         close(w, "History")?;
@@ -685,10 +709,27 @@ fn write_text_element<W: std::io::Write>(
 ) -> Result<(), XmlError> {
     open(w, tag)?;
     if !text.is_empty() {
-        w.write_event(Event::Text(BytesText::new(text)))
+        w.write_event(Event::Text(xml_text(text)))
             .map_err(xml_err)?;
     }
     close(w, tag)
+}
+
+/// Element text for `text`, in a form every XML 1.0 reader accepts and
+/// this crate's decoder reads back as written, carriage returns included.
+///
+/// - Characters XML 1.0 can't hold at all (most C0 controls, U+FFFE,
+///   U+FFFF) are left out; see [`is_kdbx_text_char`]. The decoder drops
+///   them as it reads, so this matters only for a value set in memory.
+/// - A carriage return is written as `&#xD;`. Written raw, a reader's
+///   end-of-line normalisation would turn it into a line feed.
+fn xml_text(text: &str) -> BytesText<'_> {
+    if text.chars().all(|c| is_kdbx_text_char(c) && c != '\r') {
+        return BytesText::new(text);
+    }
+    let legal: String = text.chars().filter(|&c| is_kdbx_text_char(c)).collect();
+    let escaped = quick_xml::escape::escape(&legal).replace('\r', "&#xD;");
+    BytesText::from_escaped(escaped)
 }
 
 fn write_optional_text_element<W: std::io::Write>(
@@ -843,6 +884,125 @@ mod tests {
             vault.root.entries[0].times.expires = true;
             let back = round_trip(&vault);
             assert_eq!(back.root.entries[0].times.expiry_time, Some(expected));
+        }
+    }
+
+    /// Characters XML 1.0 can't hold are left out, since a strict reader
+    /// refuses the whole document over one; a carriage return is written
+    /// as `&#xD;` so it isn't read back as a line feed.
+    #[test]
+    fn text_is_written_as_legal_xml_and_keeps_carriage_returns() {
+        let mut vault = vault_with_one_entry();
+        let entry = &mut vault.root.entries[0];
+        entry.title = "tab\there\u{0B}\u{01}\u{FFFE}\u{FFFF} ok \u{1F600}".to_owned();
+        entry.notes = "windows\r\nline\rend & <tag>".to_owned();
+        entry.username = "\u{0}".to_owned();
+        let bytes = encode_vault(&vault).expect("encode");
+        for illegal in ["\u{0B}", "\u{01}", "\u{0}", "\u{FFFE}", "\u{FFFF}", "\r"] {
+            assert!(
+                !std::str::from_utf8(&bytes).unwrap().contains(illegal),
+                "{illegal:?} written raw"
+            );
+        }
+        let entry = &decode_vault(&bytes).expect("decode").root.entries[0];
+        assert_eq!(entry.title, "tab\there ok \u{1F600}");
+        assert_eq!(entry.notes, "windows\r\nline\rend & <tag>");
+        assert_eq!(entry.username, "");
+    }
+
+    /// `Vault::retain_kdbx_text` gives exactly what a save and reopen
+    /// gives, so a caller holding its own copy of a vault can compare it
+    /// with a decoded one. Protected values keep every character.
+    #[test]
+    fn retain_kdbx_text_matches_a_save_and_reopen() {
+        use crate::model::{
+            Attachment, AutoTypeAssociation, CustomDataItem, CustomField, CustomIcon,
+        };
+        const BAD: &str = "\u{0B}\u{1}\u{FFFF}";
+        let x = |s: &str| format!("{s}{BAD}");
+        let mut vault = vault_with_one_entry();
+        vault.meta.database_name = x("db");
+        vault
+            .meta
+            .custom_data
+            .push(CustomDataItem::new(x("mk"), x("mv"), None));
+        vault.meta.custom_icons.push(CustomIcon {
+            uuid: uuid::Uuid::from_u128(7),
+            data: vec![1],
+            name: x("icon"),
+            last_modified: None,
+        });
+        vault.root.name = x("root");
+        vault.root.notes = x("gn");
+        let entry = &mut vault.root.entries[0];
+        entry.title = x("t");
+        entry.username = x("u");
+        entry.password = x("pw");
+        entry.url = x("https://x");
+        entry.notes = x("n\r\n");
+        entry.tags = vec![x("tag")];
+        entry.override_url = x("cmd");
+        entry.custom_fields = vec![
+            CustomField::new(x("plain"), x("v"), false),
+            CustomField::new(x("secret"), x("s"), true),
+        ];
+        entry
+            .custom_data
+            .push(CustomDataItem::new(x("ek"), x("ev"), None));
+        entry.attachments.push(Attachment {
+            name: x("a.txt"),
+            ref_id: 0,
+        });
+        entry.auto_type.default_sequence = x("{USERNAME}");
+        entry.auto_type.associations.push(AutoTypeAssociation {
+            window: x("w"),
+            keystroke_sequence: x("k"),
+            unknown_xml: Vec::new(),
+        });
+        let mut snapshot = entry.clone();
+        snapshot.title = x("old");
+        entry.history.push(snapshot);
+
+        let reopened = round_trip(&vault);
+        vault.retain_kdbx_text();
+        assert_eq!(vault, reopened);
+        let entry = &vault.root.entries[0];
+        assert_eq!(entry.title, "t");
+        assert_eq!(entry.history[0].title, "old");
+        assert_eq!(entry.password, x("pw"));
+        assert_eq!(entry.custom_fields[1].value, x("s"));
+        assert_eq!(entry.custom_fields[1].key, "secret");
+    }
+
+    #[test]
+    fn a_history_snapshot_with_history_of_its_own_is_refused() {
+        let mut vault = vault_with_one_entry();
+        let mut inner = vault.root.entries[0].clone();
+        let mut snap = inner.clone();
+        inner.history.clear();
+        snap.history.push(inner);
+        vault.root.entries[0].history.push(snap);
+        match encode_vault(&vault) {
+            Err(XmlError::Unencodable { element, .. }) => assert_eq!(element, "History"),
+            other => panic!("expected Unencodable, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_kdbx3_binary_pool_past_the_id_cap_is_refused() {
+        let blank = Binary {
+            data: Vec::new(),
+            protected: false,
+        };
+        let max_len = crate::xml::MAX_KDBX3_BINARY_POOL_ID as usize + 1;
+        let mut vault = vault_with_one_entry();
+        vault.binaries = vec![blank; max_len];
+        let mut cipher = InnerStreamCipher::None;
+        encode_vault_kdbx3_with_cipher(&vault, &mut cipher).expect("a full pool encodes");
+        vault.binaries.push(vault.binaries[0].clone());
+        match encode_vault_kdbx3_with_cipher(&vault, &mut cipher) {
+            Err(XmlError::Unencodable { element, .. }) => assert_eq!(element, "Binaries"),
+            other => panic!("expected Unencodable, got {other:?}"),
         }
     }
 

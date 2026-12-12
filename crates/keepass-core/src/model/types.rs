@@ -270,6 +270,37 @@ pub fn kdbx_timestamp_from_unix_secs(unix_secs: i64) -> DateTime<Utc> {
 }
 
 // ---------------------------------------------------------------------------
+// KDBX text
+// ---------------------------------------------------------------------------
+
+/// Whether `c` can appear in a KDBX file's element text: XML 1.0's `Char`
+/// production, which is tab, line feed, carriage return, and everything
+/// from U+0020 up except U+FFFE and U+FFFF. (Surrogates can't occur in a
+/// Rust `char`.)
+///
+/// XML 1.0 has no escape for the others (most C0 controls), and a strict
+/// reader refuses a whole document that holds one, so KeePass and KeePassXC
+/// leave them out on save. This crate keeps every plain text value inside
+/// this set: the decoder drops the others as it reads (see
+/// [`retain_kdbx_text`]), and the encoder leaves them out as it writes.
+/// Protected values are exempt: they are stored as base64, so any
+/// character survives.
+#[must_use]
+pub fn is_kdbx_text_char(c: char) -> bool {
+    matches!(c, '\t' | '\n' | '\r') || (c >= ' ' && c != '\u{FFFE}' && c != '\u{FFFF}')
+}
+
+/// Drop, in place, every character of `s` a KDBX file's element text can't
+/// hold (see [`is_kdbx_text_char`]).
+///
+/// Callers that keep their own copy of vault text (a database, an index)
+/// can apply this, or [`crate::model::Vault::retain_kdbx_text`], so their
+/// copy matches what a saved file reads back as.
+pub fn retain_kdbx_text(s: &mut String) {
+    s.retain(is_kdbx_text_char);
+}
+
+// ---------------------------------------------------------------------------
 // UnknownElement
 // ---------------------------------------------------------------------------
 

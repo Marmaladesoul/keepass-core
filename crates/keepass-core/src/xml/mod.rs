@@ -23,6 +23,19 @@ pub use encoder::{
 };
 pub use reader::{XmlError, extract_generator, extract_text_at_path};
 
+/// The largest `ID` a KDBX3 `<Meta><Binaries>` pool entry may carry.
+///
+/// The decoder indexes the pool by `ID`, so an entry's `ID` sets the
+/// pool's length. KeePass writers number the pool densely from zero,
+/// so a real pool's largest `ID` is one less than its number of
+/// distinct attachments. Without a bound, a single self-closing
+/// `<Binary ID="4294967295"/>` would ask for a pool of four billion
+/// entries. At this bound a pool's placeholders take about 2 MiB,
+/// and the cap is far past any real vault's attachment count. The
+/// encoder refuses a larger pool, so it never writes a file the
+/// decoder would refuse.
+pub(crate) const MAX_KDBX3_BINARY_POOL_ID: u32 = 0xFFFF;
+
 // ---------------------------------------------------------------------------
 // Entity-reference resolution (quick-xml v0.38+ migration)
 // ---------------------------------------------------------------------------
