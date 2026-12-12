@@ -386,17 +386,9 @@ pub fn fold_entry_history(
     // attachment bytes (content-dedup'd) — the same plumbing the auto-merge
     // apply step uses. History records hold no nested history, so only their
     // top-level attachments need rebinding.
-    let rebound_peer_history: Vec<Entry> = {
-        let mut remap = crate::binary_pool::BinaryPoolRemap::new(base_binaries, peer_binaries);
-        peer.history
-            .iter()
-            .map(|h| {
-                let mut clone = h.clone();
-                remap.rebind(&mut clone.attachments);
-                clone
-            })
-            .collect()
-    };
+    let rebound_peer_history: Vec<Entry> =
+        crate::binary_pool::BinaryPoolRemap::new(base_binaries, peer_binaries)
+            .rebound_history(&peer.history);
 
     // Lossless union, honouring the unioned tombstone set. `base_binaries` is
     // now grown to cover every record on either side.

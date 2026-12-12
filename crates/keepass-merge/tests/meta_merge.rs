@@ -77,7 +77,7 @@ fn conflict_resolutions_set_union_across_merge() {
 }
 
 #[test]
-fn meta_merge_prefers_shorter_history_retention() {
+fn meta_merge_prefers_longer_history_retention() {
     let mut local = fresh_vault();
     local.meta.history_max_items = 7;
     let mut remote = fresh_vault();
@@ -85,7 +85,7 @@ fn meta_merge_prefers_shorter_history_retention() {
 
     let outcome = merge(&local, &remote).expect("merge");
     apply_merge(&mut local, &remote, &outcome, &Resolution::default()).expect("apply");
-    assert_eq!(local.meta.history_max_items, 7);
+    assert_eq!(local.meta.history_max_items, 30);
 }
 
 #[test]

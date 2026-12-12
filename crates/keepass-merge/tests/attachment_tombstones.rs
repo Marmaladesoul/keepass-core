@@ -207,3 +207,42 @@ fn attachment_tombstones_propagate_through_no_bucket_path() {
         parse_attachment_tombstones(&local_mut.root.entries[0].custom_data).expect("parse");
     assert!(merged.iter().any(|t| t.filename == "scan.pdf"));
 }
+
+#[test]
+fn remote_reattach_newer_than_the_tombstone_is_hashed_through_the_remote_pool() {
+    // Both sides know "doc.txt" (payload X) was detached on 1 March.
+    // Remote re-attached X on 1 April, newer than the tombstone, so the
+    // re-add wins. Remote's ref indexes *remote's* pool; local's pool
+    // holds an unrelated payload at the same index, which must not be
+    // what the re-add check hashes.
+    let x = b"payload-x".to_vec();
+    let tombstone = AttachmentTombstone::new("doc.txt", sha256_of(&x), ts(2026, 3, 1));
+
+    let mut local_entry = entry_with(1, (2026, 1, 1));
+    write_attachment_tombstones(&mut local_entry, std::slice::from_ref(&tombstone));
+    let mut local = vault_with(
+        local_entry.clone(),
+        vec![Binary::new(b"unrelated".to_vec(), false)],
+    );
+
+    let mut remote_entry = entry_with(1, (2026, 4, 1));
+    remote_entry.attachments.push(Attachment::new("doc.txt", 0));
+    remote_entry.history.push(local_entry);
+    let remote = vault_with(remote_entry, vec![Binary::new(x.clone(), false)]);
+
+    let outcome = merge(&local, &remote).expect("merge");
+    assert_eq!(
+        outcome.disk_only_changes.len(),
+        1,
+        "fixture must be a one-sided remote edit"
+    );
+    apply_merge(&mut local, &remote, &outcome, &Resolution::default()).expect("apply");
+
+    let atts = &local.root.entries[0].attachments;
+    assert_eq!(
+        atts.len(),
+        1,
+        "the newer re-attach must survive the tombstone"
+    );
+    assert_eq!(local.binaries[atts[0].ref_id as usize].data, x);
+}

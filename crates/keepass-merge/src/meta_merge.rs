@@ -17,8 +17,9 @@
 //! * Per-field LWW arbitrated by `<SettingsChanged>` for everything
 //!   that doesn't carry its own per-field timestamp (memory-protection
 //!   flags, colour, recommendation policies, maintenance retention).
-//! * Min-of-two for the privacy-conservative caps (`HistoryMaxItems`,
-//!   `HistoryMaxSize`).
+//! * Max-of-two for the history caps (`HistoryMaxItems`,
+//!   `HistoryMaxSize`), "unlimited" counting as the largest: a merge
+//!   never shrinks the history another copy keeps.
 //! * Max-of-two for advancing-only provenance timestamps
 //!   (`SettingsChanged` itself, `RecycleBinChanged`).
 //! * Grow-only CRDT for the custom-icon pool, keyed by UUID; per-UUID
@@ -181,12 +182,16 @@ pub fn merge_meta_scalars(local: &mut Meta, remote: &Meta) {
     local.master_key_changed =
         advance_only_max(local.master_key_changed, remote.master_key_changed);
 
-    // --- Privacy-conservative caps: min-of-two with the "unlimited"
-    // sentinel (`-1`) treated as "infinity". A side that prefers
-    // shorter retention always wins so the merge can't silently expand
-    // a user's chosen quota.
+    // --- History caps: max-of-two with the "unlimited" sentinel (`-1`)
+    // treated as infinity. The caps carry no timestamp, and a consumer
+    // prunes every entry's history to the merged cap, so taking the
+    // smaller one let a single copy that wrote a low cap (0, say) drain
+    // and tombstone the history on every replica, and the cap could
+    // never be raised again. The more generous cap can't lose history.
+    // The trade-off: lowering a cap on one copy no longer shrinks the
+    // others' history; it reverts on the next merge.
     let prev_max_items = local.history_max_items;
-    local.history_max_items = min_with_unlimited(local.history_max_items, remote.history_max_items);
+    local.history_max_items = max_with_unlimited(local.history_max_items, remote.history_max_items);
     if prev_max_items != remote.history_max_items && prev_max_items != local.history_max_items {
         crate::events::emit(&crate::MergeEvent::HistoryRetentionConverged {
             local_max_items: prev_max_items,
@@ -194,7 +199,7 @@ pub fn merge_meta_scalars(local: &mut Meta, remote: &Meta) {
             picked_max_items: local.history_max_items,
         });
     }
-    local.history_max_size = min_with_unlimited(local.history_max_size, remote.history_max_size);
+    local.history_max_size = max_with_unlimited(local.history_max_size, remote.history_max_size);
 
     // NOTE: `generator`, `header_hash`, `unknown_xml` are not merged
     // per the spec. `generator` is overwritten by whichever writer
@@ -204,19 +209,19 @@ pub fn merge_meta_scalars(local: &mut Meta, remote: &Meta) {
     // custom-data are merged by `merge_meta`, not here.
 }
 
-/// `min` with any negative value (`HistoryMaxItems` / `HistoryMaxSize`
+/// `max` with any negative value (`HistoryMaxItems` / `HistoryMaxSize`
 /// use `-1` as the "unlimited" sentinel) treated as infinity. So
-/// `min(7, -1) = 7`, `min(-1, 30) = 30`, `min(7, 30) = 7`,
-/// `min(-1, -1) = -1`. Generic over the signed integer width so the
-/// `i32` (`HistoryMaxItems`) and `i64` (`HistoryMaxSize`) callers share
-/// one implementation; `From<i8>` supplies the `0`/`-1` constants.
-fn min_with_unlimited<T: Ord + Copy + From<i8>>(a: T, b: T) -> T {
+/// `max(7, -1) = -1`, `max(-1, 30) = -1`, `max(7, 30) = 30`,
+/// `max(0, 7) = 7`. Any negative input comes out as `-1`, the canonical
+/// "unlimited". Generic over the signed integer width so the `i32`
+/// (`HistoryMaxItems`) and `i64` (`HistoryMaxSize`) callers share one
+/// implementation; `From<i8>` supplies the `0`/`-1` constants.
+fn max_with_unlimited<T: Ord + Copy + From<i8>>(a: T, b: T) -> T {
     let zero = T::from(0);
-    match (a < zero, b < zero) {
-        (true, true) => T::from(-1),
-        (true, false) => b,
-        (false, true) => a,
-        (false, false) => a.min(b),
+    if a < zero || b < zero {
+        T::from(-1)
+    } else {
+        a.max(b)
     }
 }
 
@@ -338,27 +343,44 @@ mod tests {
     }
 
     #[test]
-    fn history_max_items_takes_min_preferring_concrete_over_unlimited() {
-        let mut l = fresh();
-        l.history_max_items = 7;
-        let mut r = fresh();
-        r.history_max_items = 30;
-        merge_meta(&mut l, &r);
-        assert_eq!(l.history_max_items, 7);
+    fn history_max_items_takes_the_more_generous_cap_with_unlimited_on_top() {
+        for (local, remote, merged) in [
+            (7, 30, 30),
+            (30, 7, 30),
+            (-1, 7, -1),
+            (7, -1, -1),
+            (-1, -1, -1),
+        ] {
+            let mut l = fresh();
+            l.history_max_items = local;
+            let mut r = fresh();
+            r.history_max_items = remote;
+            merge_meta(&mut l, &r);
+            assert_eq!(l.history_max_items, merged, "max({local}, {remote})");
+        }
+    }
 
-        let mut l = fresh();
-        l.history_max_items = -1; // unlimited
-        let mut r = fresh();
-        r.history_max_items = 7;
-        merge_meta(&mut l, &r);
-        assert_eq!(l.history_max_items, 7);
+    #[test]
+    fn a_zero_history_cap_from_either_side_does_not_win() {
+        let defaults = fresh();
+        let mut zeroed = fresh();
+        zeroed.history_max_items = 0;
+        zeroed.history_max_size = 0;
+        for (mut l, r) in [(zeroed.clone(), fresh()), (fresh(), zeroed.clone())] {
+            merge_meta(&mut l, &r);
+            assert_eq!(l.history_max_items, defaults.history_max_items);
+            assert_eq!(l.history_max_size, defaults.history_max_size);
+        }
+    }
 
+    #[test]
+    fn history_max_size_takes_the_more_generous_cap_with_unlimited_on_top() {
         let mut l = fresh();
-        l.history_max_items = -1;
+        l.history_max_size = 1024;
         let mut r = fresh();
-        r.history_max_items = -1;
+        r.history_max_size = -1;
         merge_meta(&mut l, &r);
-        assert_eq!(l.history_max_items, -1);
+        assert_eq!(l.history_max_size, -1);
     }
 
     #[test]

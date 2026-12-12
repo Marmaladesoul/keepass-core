@@ -19,7 +19,7 @@ use crate::tombstone::{
     parse_tombstones, tombstone_set, union_history_tombstones, write_tombstones_to_custom_data,
 };
 
-use super::resolution::{apply_attachment_resolutions, rebind_history};
+use super::resolution::apply_attachment_resolutions;
 use crate::field_access::copy_field;
 
 // ---------------------------------------------------------------------------
@@ -27,26 +27,13 @@ use crate::field_access::copy_field;
 // ---------------------------------------------------------------------------
 
 pub(super) fn apply_group_tree(local: &mut Vault, remote: &Vault) {
-    let local_tombstones: HashMap<Uuid, Option<chrono::DateTime<chrono::Utc>>> = local
-        .deleted_objects
-        .iter()
-        .map(|t| (t.uuid, t.deleted_at))
-        .collect();
-    let remote_tombstones: HashMap<Uuid, Option<chrono::DateTime<chrono::Utc>>> = remote
-        .deleted_objects
-        .iter()
-        .map(|t| (t.uuid, t.deleted_at))
-        .collect();
-
     // Pass 1: take later-mtime metadata for every group present on both
     // sides. Recursive so nested groups are handled.
     take_later_group_metadata(&mut local.root, &remote.root);
 
-    // Pass 2: drop any local group whose id is in remote's tombstones,
-    // unless the local group's last_modification_time is later than
-    // the tombstone's deleted_at (conservative: don't silently delete a
-    // locally-edited group).
-    drop_remotely_tombstoned_groups(&mut local.root, &remote_tombstones);
+    // Tombstoned groups are NOT dropped here: whether one goes is decided
+    // from the merged tree once the entry passes have run, by
+    // [`materialize_group_tombstones`].
 
     // Pass 3: reparent groups whose parent differs between sides and
     // whose remote `location_changed` is strictly newer. Spec §2.2
@@ -57,10 +44,11 @@ pub(super) fn apply_group_tree(local: &mut Vault, remote: &Vault) {
     // remote-side group is inserted.
     apply_concurrent_group_moves(local, remote);
 
-    // Pass 4: add any remote group not present locally and not in
-    // local's tombstones. Insert under the resolved parent (matches
-    // remote's path) or under local's root as fallback.
-    add_remote_only_groups(local, remote, &local_tombstones);
+    // Pass 4: add any remote group not present locally, even one local
+    // tombstoned: [`materialize_group_tombstones`] drops it again unless
+    // content survives under it. Insert under the resolved parent
+    // (matches remote's path) or under local's root as fallback.
+    add_remote_only_groups(local, remote);
 
     // Pass 5: reparent entries whose owning group differs between
     // sides. Spec §2.3 arbitrates concurrent entry moves by LWW; we
@@ -272,28 +260,58 @@ pub(super) fn take_later_group_metadata(local: &mut Group, remote: &Group) {
     });
 }
 
-pub(super) fn drop_remotely_tombstoned_groups(
-    group: &mut Group,
-    tombstones: &HashMap<Uuid, Option<chrono::DateTime<chrono::Utc>>>,
-) {
-    group.groups.retain(|g| {
-        let Some(deleted_at) = tombstones.get(&g.id.0) else {
-            return true;
-        };
-        // Conservative keep: if the local group's mtime is later than
-        // the tombstone's deleted_at (or either is missing), keep.
-        conservative_edit_wins(g.times.last_modification_time, *deleted_at)
-    });
-    for sub in &mut group.groups {
-        drop_remotely_tombstoned_groups(sub, tombstones);
-    }
+/// Decide every tombstoned group's fate from the merged tree, after the
+/// entry passes and the tombstone union have run.
+///
+/// A group carrying a tombstone (from either side, now unioned into
+/// `tombstones`) is **dead** when nothing in its subtree survives: no
+/// entry, no subgroup that stays, and no edit to the group itself after
+/// the deletion. A dead group is dropped, and its tombstone stays so the
+/// delete propagates. Any other tombstoned group stays and its
+/// tombstone is scrubbed, so no live group carries its own tombstone.
+///
+/// Judging the group by its own modification time alone, before the
+/// entries were placed, dropped entries created or edited under it after
+/// the delete together with the group, with no tombstone for them.
+/// Deciding from the merged tree is a pure function of the converged
+/// state, so both replicas reach the same verdict.
+pub(super) fn materialize_group_tombstones(root: &mut Group, tombstones: &mut Vec<DeletedObject>) {
+    let deleted_at: HashMap<Uuid, Option<chrono::DateTime<chrono::Utc>>> =
+        tombstones.iter().map(|t| (t.uuid, t.deleted_at)).collect();
+    let mut kept: HashSet<Uuid> = HashSet::new();
+    // The root is never dropped; settle its subtree.
+    root.groups
+        .retain_mut(|child| settle_tombstoned_group(child, &deleted_at, &mut kept));
+    tombstones.retain(|t| !kept.contains(&t.uuid));
 }
 
-pub(super) fn add_remote_only_groups(
-    local: &mut Vault,
-    remote: &Vault,
-    local_tombstones: &HashMap<Uuid, Option<chrono::DateTime<chrono::Utc>>>,
-) {
+/// Settle `group`'s subtree bottom-up and return whether `group` stays.
+/// Records each tombstoned group that stays in `kept`.
+fn settle_tombstoned_group(
+    group: &mut Group,
+    deleted_at: &HashMap<Uuid, Option<chrono::DateTime<chrono::Utc>>>,
+    kept: &mut HashSet<Uuid>,
+) -> bool {
+    group
+        .groups
+        .retain_mut(|child| settle_tombstoned_group(child, deleted_at, kept));
+    let Some(&deleted) = deleted_at.get(&group.id.0) else {
+        return true;
+    };
+    // Every child still present stays, so a non-empty `groups` means
+    // something under this group survives. The edit check keeps the
+    // conservative posture: a group edited after the delete (or with
+    // either time unknown) stays.
+    let alive = !group.entries.is_empty()
+        || !group.groups.is_empty()
+        || conservative_edit_wins(group.times.last_modification_time, deleted);
+    if alive {
+        kept.insert(group.id.0);
+    }
+    alive
+}
+
+pub(super) fn add_remote_only_groups(local: &mut Vault, remote: &Vault) {
     let local_ids: HashSet<GroupId> = local.root.iter_groups().map(|g| g.id).collect();
     // (id, parent_id, cloned group) for every non-root remote group;
     // each group's children are covered by their own iteration, so the
@@ -307,9 +325,6 @@ pub(super) fn add_remote_only_groups(
         .collect();
     for (id, parent_id, group_meta) in remote_groups {
         if local_ids.contains(&id) {
-            continue;
-        }
-        if local_tombstones.contains_key(&id.0) {
             continue;
         }
         // Insert a child copy with empty children — the children, if
@@ -356,7 +371,7 @@ pub(super) fn build_merged_entry(
     // Rebind remote's history before merging so the combined output
     // carries only local-pool ref_ids regardless of which records win
     // the dedup. Slice 4's merge_histories handles dedup + ordering.
-    let rebound_remote_history = rebind_history(&remote.history, remap);
+    let rebound_remote_history = remap.rebound_history(&remote.history);
 
     // Snapshot the loser's pre-merge state into history so a later
     // viewer can see what was overwritten. The snapshot has its
@@ -511,7 +526,17 @@ pub(super) fn build_merged_entry(
 /// tombstones from both sides and recomputes the union when it builds
 /// its merged entry, so the pre-pass's in-place mutation just feeds
 /// it a head start.
-pub(super) fn union_history_tombstones_across_entries(local_root: &mut Group, remote: &Vault) {
+///
+/// `local_binaries` is the local vault's binary pool: every record
+/// filtered here is a local one, and a tombstone's hash covers the
+/// record's attachment payloads, so hashing without the pool would let
+/// an attachment-bearing record match its attachment-free twin from the
+/// same second (and a tombstoned attachment-bearing record never match).
+pub(super) fn union_history_tombstones_across_entries(
+    local_root: &mut Group,
+    remote: &Vault,
+    local_binaries: &[Binary],
+) {
     let remote_entries: HashMap<EntryId, &Entry> =
         remote.root.iter_entries().map(|e| (e.id, e)).collect();
     for entry in local_root.iter_entries_mut() {
@@ -530,15 +555,10 @@ pub(super) fn union_history_tombstones_across_entries(local_root: &mut Group, re
         let unioned = crate::tombstone::union_history_tombstones(&local_ts, &remote_ts);
         let ts_set = crate::tombstone::tombstone_set(&unioned);
         // Filter local's history against the unioned set. Records
-        // tombstoned on either side drop here. We treat content-hash
-        // mismatch as "not in set"; binaries are passed as &[]
-        // because slice B5's attachment-hashing extension isn't
-        // landed yet and the production paths in build_*_entry use
-        // the local pool — empty matches the current
-        // `entry_content_hash` contract (uses binaries only for
-        // attachment refs, no-op for the entries we hold here).
+        // tombstoned on either side drop here. A content-hash mismatch
+        // counts as "not in set".
         entry.history.retain(|h| {
-            let hash = crate::hash::entry_content_hash(h, &[]);
+            let hash = crate::hash::entry_content_hash(h, local_binaries);
             // Second-resolution mtime to match the (truncated) keys in
             // `ts_set` — see `build_merged_entry` and `merge_histories`.
             let mtime = crate::time::second_resolution(h.times.last_modification_time);

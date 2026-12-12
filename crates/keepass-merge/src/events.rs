@@ -26,18 +26,21 @@
 //! - **Not logged**: cosmetic LWW (colour / icon), device-local UI
 //!   state, `Times.*` advancement.
 //!
-//! Prose templates from spec §6 are used verbatim where the spec
-//! provides them. The engine layer remains free to retranslate or
-//! reformat; the event's structured fields carry enough information
-//! to do so.
+//! Prose templates from spec §6 are used verbatim in `Display` where
+//! the spec provides them. The engine layer remains free to retranslate
+//! or reformat; the event's structured fields carry enough information
+//! to do so. The logged records carry no vault content (no titles,
+//! names or values), because a subscriber may write them to a plain
+//! diagnostic log.
 
 use chrono::{DateTime, Utc};
 use keepass_core::model::{EntryId, GroupId};
 
 /// One typed merge event. The structured variants let an engine-side
 /// subscriber persist a row in the future activity log without
-/// reparsing the merge crate's tracing prose; the prose itself is
-/// derivable from `Display` for log readability.
+/// reparsing the merge crate's tracing prose. `Display` renders the
+/// spec §6 prose, titles included, for a caller's own UI; what is
+/// logged is content-free (see `emit`).
 #[derive(Debug, Clone)]
 #[non_exhaustive]
 pub enum MergeEvent {
@@ -123,8 +126,9 @@ pub enum MergeEvent {
         remote_parent: GroupId,
     },
     /// `<Meta><HistoryMax*>` differed between sides; the spec §2.1
-    /// "shorter retention wins" rule picked the more conservative
-    /// cap. Spec §6 always-info.
+    /// "longer retention wins" rule picked the more generous cap, so
+    /// the merge never trims history another copy keeps. Spec §6
+    /// always-info.
     HistoryRetentionConverged {
         /// Local-side max-items.
         local_max_items: i32,
@@ -223,7 +227,7 @@ impl std::fmt::Display for MergeEvent {
             } => {
                 write!(
                     f,
-                    "History retention set to {local_max_items} locally and {remote_max_items} remotely — kept {picked_max_items} (more privacy-conservative)"
+                    "History retention set to {local_max_items} locally and {remote_max_items} remotely — kept {picked_max_items} (the more generous)"
                 )
             }
             Self::VaultMetaFieldLww {
@@ -244,28 +248,30 @@ impl std::fmt::Display for MergeEvent {
 /// per spec §6. Engine layers register a tracing subscriber to
 /// observe the events; the merge crate stays pure.
 ///
-/// The emitted prose matches `Display`; structured fields are
-/// emitted alongside so a subscriber can extract them without
-/// re-parsing.
+/// **What is logged carries no vault content.** A subscriber may write
+/// these records to an unencrypted diagnostic log, and a peer chooses
+/// which entries reach a merge, so the record holds ids, counts and the
+/// standard names of vault-meta fields only. Titles, group names, field
+/// keys and meta values stay on the [`MergeEvent`] (and in its
+/// `Display` prose) for a caller that shows them in its own UI; they
+/// never reach the logged fields or message.
 #[allow(clippy::too_many_lines)]
 pub(crate) fn emit(event: &MergeEvent) {
     match event {
-        MergeEvent::LcaMissing { entry, title } => {
+        MergeEvent::LcaMissing { entry, title: _ } => {
             tracing::warn!(
                 target: "keys.sync.merge",
                 event = "lca_missing",
                 entry_id = ?entry,
-                title = %title,
-                "{event}"
+                "Entry has no shared history between the two copies; its changes need review"
             );
         }
-        MergeEvent::CorruptionSignal { entry, title } => {
+        MergeEvent::CorruptionSignal { entry, title: _ } => {
             tracing::error!(
                 target: "keys.sync.merge",
                 event = "corruption_signal",
                 entry_id = ?entry,
-                title = %title,
-                "{event}"
+                "Entry has the same id on both copies but no shared history"
             );
         }
         MergeEvent::MasterKeyDisagreement {
@@ -277,12 +283,12 @@ pub(crate) fn emit(event: &MergeEvent) {
                 event = "master_key_disagreement",
                 local_changed_at = %local_changed_at,
                 remote_changed_at = %remote_changed_at,
-                "{event}"
+                "Both copies changed the master key independently"
             );
         }
         MergeEvent::ConflictParked {
             entry,
-            title,
+            title: _,
             fields,
             sensitive,
         } => {
@@ -290,24 +296,22 @@ pub(crate) fn emit(event: &MergeEvent) {
                 target: "keys.sync.merge",
                 event = "conflict_parked",
                 entry_id = ?entry,
-                title = %title,
-                fields = ?fields,
+                field_count = fields.len(),
                 sensitive = %sensitive,
-                "{event}"
+                "Entry edited on both copies; conflict parked for review"
             );
         }
-        MergeEvent::EntryRestoredFromDeletion { entry, title } => {
+        MergeEvent::EntryRestoredFromDeletion { entry, title: _ } => {
             tracing::info!(
                 target: "keys.sync.merge",
                 event = "entry_restored_from_deletion",
                 entry_id = ?entry,
-                title = %title,
-                "{event}"
+                "Entry deleted on one copy and edited on the other; restored"
             );
         }
         MergeEvent::GroupConcurrentMove {
             group,
-            name,
+            name: _,
             local_parent,
             remote_parent,
         } => {
@@ -315,15 +319,14 @@ pub(crate) fn emit(event: &MergeEvent) {
                 target: "keys.sync.merge",
                 event = "group_concurrent_move",
                 group_id = ?group,
-                name = %name,
                 local_parent = ?local_parent,
                 remote_parent = ?remote_parent,
-                "{event}"
+                "Group moved on both copies; kept the newer location"
             );
         }
         MergeEvent::EntryConcurrentMove {
             entry,
-            title,
+            title: _,
             local_parent,
             remote_parent,
         } => {
@@ -331,10 +334,9 @@ pub(crate) fn emit(event: &MergeEvent) {
                 target: "keys.sync.merge",
                 event = "entry_concurrent_move",
                 entry_id = ?entry,
-                title = %title,
                 local_parent = ?local_parent,
                 remote_parent = ?remote_parent,
-                "{event}"
+                "Entry moved on both copies; kept the newer location"
             );
         }
         MergeEvent::HistoryRetentionConverged {
@@ -348,21 +350,19 @@ pub(crate) fn emit(event: &MergeEvent) {
                 local = %local_max_items,
                 remote = %remote_max_items,
                 picked = %picked_max_items,
-                "{event}"
+                "History caps differed; kept the more generous"
             );
         }
         MergeEvent::VaultMetaFieldLww {
             field,
-            local_value,
-            remote_value,
+            local_value: _,
+            remote_value: _,
         } => {
             tracing::info!(
                 target: "keys.sync.merge",
                 event = "vault_meta_field_lww",
                 field = %field,
-                local = %local_value,
-                remote = %remote_value,
-                "{event}"
+                "Vault setting changed on both copies; kept the newer value"
             );
         }
     }
@@ -417,5 +417,88 @@ mod tests {
         let s = format!("{sensitive}");
         assert!(p.contains("field edits"));
         assert!(s.contains("sensitive"));
+    }
+
+    /// A subscriber that records every event's fields, message
+    /// included, as text.
+    #[derive(Clone, Default)]
+    struct Capture(std::sync::Arc<std::sync::Mutex<String>>);
+
+    struct Collect<'a>(&'a mut String);
+
+    impl tracing::field::Visit for Collect<'_> {
+        fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+            use std::fmt::Write as _;
+            let _ = write!(self.0, " {}={value:?}", field.name());
+        }
+    }
+
+    impl tracing::Subscriber for Capture {
+        fn enabled(&self, _: &tracing::Metadata<'_>) -> bool {
+            true
+        }
+        fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+            tracing::span::Id::from_u64(1)
+        }
+        fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
+        fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+        fn event(&self, event: &tracing::Event<'_>) {
+            event.record(&mut Collect(&mut self.0.lock().unwrap()));
+        }
+        fn enter(&self, _: &tracing::span::Id) {}
+        fn exit(&self, _: &tracing::span::Id) {}
+    }
+
+    #[test]
+    fn logged_events_carry_ids_but_no_vault_content() {
+        const SECRET: &str = "Secret-Bank-Login";
+        let entry = EntryId(Uuid::from_u128(7));
+        let group = GroupId(Uuid::from_u128(8));
+        let events = [
+            MergeEvent::LcaMissing {
+                entry,
+                title: SECRET.into(),
+            },
+            MergeEvent::CorruptionSignal {
+                entry,
+                title: SECRET.into(),
+            },
+            MergeEvent::ConflictParked {
+                entry,
+                title: SECRET.into(),
+                fields: vec![SECRET.into()],
+                sensitive: true,
+            },
+            MergeEvent::EntryRestoredFromDeletion {
+                entry,
+                title: SECRET.into(),
+            },
+            MergeEvent::GroupConcurrentMove {
+                group,
+                name: SECRET.into(),
+                local_parent: group,
+                remote_parent: group,
+            },
+            MergeEvent::EntryConcurrentMove {
+                entry,
+                title: SECRET.into(),
+                local_parent: group,
+                remote_parent: group,
+            },
+            MergeEvent::VaultMetaFieldLww {
+                field: "DatabaseName",
+                local_value: SECRET.into(),
+                remote_value: SECRET.into(),
+            },
+        ];
+        for event in &events {
+            let capture = Capture::default();
+            tracing::subscriber::with_default(capture.clone(), || emit(event));
+            let logged = capture.0.lock().unwrap().clone();
+            assert!(logged.contains("event="), "nothing logged for {event:?}");
+            assert!(!logged.contains(SECRET), "vault content logged: {logged}");
+            // The struct (and its Display, for a caller's own UI) keeps it.
+            assert!(format!("{event}").contains(SECRET));
+        }
     }
 }

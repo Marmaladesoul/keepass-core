@@ -6,9 +6,9 @@
 //! choices. The attachment-conflict path (which spans both the
 //! caller-driven [`AttachmentChoice`] decisions and the
 //! auto-resolution machinery from `entry_merge`) lives here too,
-//! along with the small leaf helpers (`install_side`, `pick_rename`,
-//! `rebind_history`) it relies on. Field-level read/copy/clear by KDBX
-//! name lives in [`crate::field_access`].
+//! along with the small leaf helpers (`install_side`, `pick_rename`)
+//! it relies on. Field-level read/copy/clear by KDBX name lives in
+//! [`crate::field_access`].
 
 use std::collections::{HashMap, HashSet};
 
@@ -202,6 +202,7 @@ pub(super) fn apply_delete_edit_resolutions(
     local_tombstones: &mut Vec<DeletedObject>,
     outcome: &MergeOutcome,
     resolution: &Resolution,
+    remap: &mut BinaryPoolRemap<'_>,
 ) -> HashSet<Uuid> {
     let mut kept_local = HashSet::new();
     for id in &outcome.delete_edit_conflicts {
@@ -215,12 +216,16 @@ pub(super) fn apply_delete_edit_resolutions(
                 local_tombstones.retain(|t| t.uuid != id.0);
             }
             (DeleteEditChoice::KeepLocal, Some((remote_entry, remote_parent))) => {
-                // Symmetric: restore from remote. Insert under the
+                // Symmetric: restore from remote. Its attachment refs
+                // (current and history) index the remote pool, so
+                // rebind them before install. Insert under the
                 // remote-mirrored parent if it exists locally; fall
                 // back to root.
+                let mut restored = remote_entry.clone();
+                remap.rebind_entry(&mut restored);
                 match local_root.group_mut(*remote_parent) {
-                    Some(parent) => parent.entries.push(remote_entry.clone()),
-                    None => local_root.entries.push(remote_entry.clone()),
+                    Some(parent) => parent.entries.push(restored),
+                    None => local_root.entries.push(restored),
                 }
                 // Drop local's tombstone (see policy doc above).
                 kept_local.insert(id.0);
@@ -286,12 +291,7 @@ pub(super) fn apply_entry_conflict_resolutions(
             &conflict.local,
             &conflict.remote,
         );
-        apply_attachment_tombstones(
-            &mut merged,
-            &conflict.local,
-            &conflict.remote,
-            remap.local_binaries(),
-        );
+        apply_attachment_tombstones(&mut merged, &conflict.local, &conflict.remote, remap);
         if let Some(slot) = local_root.entry_mut(conflict.entry_id) {
             *slot = merged;
         }
@@ -385,16 +385,17 @@ pub(super) fn apply_merged_tags(
 /// `(filename, hash)` with earliest `at` winning, then drop any
 /// attachment whose `(filename, hash)` is tombstoned unless the
 /// holding side's mtime is strictly newer than the tombstone's `at`
-/// (the spec §4 re-add escape hatch). `binaries` is the local pool —
-/// `remap` has already rebound any remote-sourced refs by the time
-/// this runs, so every attachment on `merged` indexes into the local
-/// pool.
+/// (the spec §4 re-add escape hatch). `remap` has already rebound any
+/// remote-sourced refs by the time this runs, so every attachment on
+/// `merged` (and on `local_entry`) indexes into the local pool, while
+/// `remote_entry`'s untouched refs still index the remote pool.
 pub(super) fn apply_attachment_tombstones(
     merged: &mut Entry,
     local_entry: &Entry,
     remote_entry: &Entry,
-    binaries: &[Binary],
+    remap: &BinaryPoolRemap<'_>,
 ) {
+    let binaries = remap.local_binaries();
     let local_ts =
         crate::tombstone::parse_attachment_tombstones(&local_entry.custom_data).unwrap_or_default();
     let remote_ts = crate::tombstone::parse_attachment_tombstones(&remote_entry.custom_data)
@@ -423,7 +424,7 @@ pub(super) fn apply_attachment_tombstones(
         .attachments
         .iter()
         .filter_map(|a| {
-            let bin = binaries.get(a.ref_id as usize)?;
+            let bin = remap.remote_binaries().get(a.ref_id as usize)?;
             Some((a.name.as_str(), sha256(&bin.data)))
         })
         .collect();
@@ -549,12 +550,13 @@ pub(super) fn build_resolved_entry(
     // the auto-resolution paths. Rebind the remote-side history records
     // before merging so the combined result carries only local-pool
     // ref_ids.
-    let rebound_remote_history = rebind_history(&conflict.remote.history, remap);
+    let rebound_remote_history = remap.rebound_history(&conflict.remote.history);
     // Rebind the remote *current* too (history cleared) so it can be added as
     // the rejected-side snapshot below in the local binary pool's ref space.
     let mut remote_current = conflict.remote.clone();
     remote_current.history.clear();
-    let rebound_remote_current = rebind_history(std::slice::from_ref(&remote_current), remap)
+    let rebound_remote_current = remap
+        .rebound_history(std::slice::from_ref(&remote_current))
         .pop()
         .unwrap_or(remote_current);
     // After rebinding we're done mutating the binary pool for this
@@ -651,30 +653,7 @@ pub(super) fn apply_attachment_resolutions(
             Side::Local => local_entry,
             Side::Remote => remote_entry,
         };
-        let want = winning_side_entry
-            .attachments
-            .iter()
-            .find(|a| a.name == res.name);
-
-        match want {
-            Some(chosen) => {
-                let mut new_att = chosen.clone();
-                // Remote-side refs index into the remote pool; rebind.
-                if matches!(res.side, Side::Remote) {
-                    remap.rebind(std::slice::from_mut(&mut new_att));
-                }
-                if let Some(pos) = merged.attachments.iter().position(|a| a.name == res.name) {
-                    merged.attachments[pos] = new_att;
-                } else {
-                    merged.attachments.push(new_att);
-                }
-            }
-            None => {
-                // Winning side doesn't hold this name (e.g.
-                // `HonourDeletion`). Strip from merged.
-                merged.attachments.retain(|a| a.name != res.name);
-            }
-        }
+        install_side(merged, winning_side_entry, &res.name, res.side, remap);
     }
 }
 
@@ -730,17 +709,18 @@ pub(super) fn apply_caller_attachment_choices(
                 };
                 let mut new_att = remote_att.clone();
                 new_att.name = renamed;
-                remap.rebind(std::slice::from_mut(&mut new_att));
-                merged.attachments.push(new_att);
+                if remap.rebind_one(&mut new_att) {
+                    merged.attachments.push(new_att);
+                }
             }
         }
     }
 }
 
 /// Install one side's view of an attachment named `name` onto
-/// `merged`. Mirrors the `apply_attachment_resolutions` per-name
-/// reconciliation but is keyed by an explicit side rather than a
-/// classifier output.
+/// `merged`: the per-name reconciliation shared by the classifier's
+/// auto-resolutions (`apply_attachment_resolutions`) and the caller's
+/// attachment choices.
 pub(super) fn install_side(
     merged: &mut Entry,
     side_entry: &Entry,
@@ -748,13 +728,20 @@ pub(super) fn install_side(
     side: Side,
     remap: &mut BinaryPoolRemap<'_>,
 ) {
-    let want = side_entry.attachments.iter().find(|a| a.name == name);
+    // Remote-side refs index into the remote pool; rebind. A remote
+    // attachment whose ref addresses no binary has no payload, so it
+    // counts as absent.
+    let want = side_entry
+        .attachments
+        .iter()
+        .find(|a| a.name == name)
+        .cloned();
+    let want = match (want, side) {
+        (Some(mut att), Side::Remote) => remap.rebind_one(&mut att).then_some(att),
+        (want, _) => want,
+    };
     match want {
-        Some(chosen) => {
-            let mut new_att = chosen.clone();
-            if matches!(side, Side::Remote) {
-                remap.rebind(std::slice::from_mut(&mut new_att));
-            }
+        Some(new_att) => {
             if let Some(pos) = merged.attachments.iter().position(|a| a.name == name) {
                 merged.attachments[pos] = new_att;
             } else {
@@ -762,7 +749,8 @@ pub(super) fn install_side(
             }
         }
         None => {
-            // Chosen side doesn't have this name — drop from merged.
+            // Chosen side doesn't have this name (e.g. `HonourDeletion`)
+            // — drop from merged.
             merged.attachments.retain(|a| a.name != name);
         }
     }
@@ -801,17 +789,4 @@ pub(super) fn pick_rename(
         }
     }
     candidate
-}
-
-/// Clone every history record and rebind its top-level attachments
-/// (history records themselves have no nested history per KDBX).
-pub(super) fn rebind_history(history: &[Entry], remap: &mut BinaryPoolRemap<'_>) -> Vec<Entry> {
-    history
-        .iter()
-        .map(|h| {
-            let mut clone = h.clone();
-            remap.rebind(&mut clone.attachments);
-            clone
-        })
-        .collect()
 }
