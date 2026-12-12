@@ -147,6 +147,10 @@ fn xml_error_all_variants_display() {
             element: "Times/LastModificationTime",
             detail: "not a valid RFC3339 timestamp".into(),
         },
+        XmlError::Unencodable {
+            element: "ExpiryTime",
+            detail: "timestamp is outside the KDBX range".into(),
+        },
     ];
 
     for err in &cases {

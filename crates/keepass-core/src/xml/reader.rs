@@ -36,6 +36,16 @@ pub enum XmlError {
         /// Human-readable detail about the failure.
         detail: String,
     },
+
+    /// A model value has no representation the decoder would read back,
+    /// so the encoder refused to write it.
+    #[error("cannot encode element {element}: {detail}")]
+    Unencodable {
+        /// The element whose value could not be written.
+        element: &'static str,
+        /// Human-readable detail about the value.
+        detail: String,
+    },
 }
 
 impl From<quick_xml::Error> for XmlError {

@@ -1,0 +1,7 @@
+# Seeds for failure cases proptest has generated in the past. It is
+# automatically read and these particular cases re-run before any
+# novel cases are generated.
+#
+# It is recommended to check this file in to source control so that
+# everyone who runs the test benefits from these saved cases.
+cc 3cae583a352b758f038f83aea73f9a80b0d3f276b9569315d8b0d181486d0266 # shrinks to expiry = "AAAAAAAAAAA=", created = "0001-01-02T00:00:00.000000001+00:00", group_modified = "AAAAAAAAAAA=", deleted = "AAAAAAAAAAA="
