@@ -23,7 +23,9 @@ use keepass_core::format::{
     InnerStreamAlgorithm, LengthWidth, MasterSeed, TlvField, VarDictionary, VarValue,
     hashed_block_stream, hmac_block_stream, read_header_fields, write_header_fields,
 };
+use keepass_core::model::{KDBX_TIMESTAMP_MAX_UNIX_SECS, KDBX_TIMESTAMP_MIN_UNIX_SECS};
 use keepass_core::secret::TransformedKey;
+use keepass_core::xml::{decode_vault, encode_vault};
 use proptest::collection::{btree_map, vec};
 use proptest::prelude::*;
 
@@ -249,5 +251,88 @@ proptest! {
         let mut b = InnerStreamCipher::new(InnerStreamAlgorithm::ChaCha20, &key).unwrap();
         b.process(&mut buf);
         prop_assert_eq!(buf, plaintext);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// XML timestamps
+// ---------------------------------------------------------------------------
+
+/// A KDBX4 base64 timestamp: any i64 count of seconds since year 1, the
+/// whole of what the wire form can carry. Half the cases sit within a day
+/// of the KDBX range's edges, where off-by-one bugs live.
+fn base64_timestamp() -> impl Strategy<Value = String> {
+    use base64::Engine as _;
+    const YEAR_ONE: i64 = -KDBX_TIMESTAMP_MIN_UNIX_SECS;
+    const DAY: i64 = 86_400;
+    let near = |edge: i64| (edge - DAY)..=(edge + DAY);
+    prop_oneof![
+        any::<i64>(),
+        near(0),
+        near(KDBX_TIMESTAMP_MAX_UNIX_SECS + YEAR_ONE),
+    ]
+    .prop_map(|secs| base64::engine::general_purpose::STANDARD.encode(secs.to_le_bytes()))
+}
+
+/// An RFC 3339 timestamp the ISO-8601 path accepts: any four-digit year
+/// (0000 included), an optional fraction, and any offset up to ±23:59, so
+/// the UTC instant can fall either side of the KDBX range.
+fn iso_timestamp() -> impl Strategy<Value = String> {
+    (
+        (0u32..=9999, 1u32..=12, 1u32..=28),
+        (0u32..=23, 0u32..=59, 0u32..=59),
+        prop::option::of(0u32..1_000_000_000),
+        -1439i32..=1439,
+    )
+        .prop_map(|((y, mo, d), (h, mi, s), frac, offset)| {
+            let frac = frac.map_or(String::new(), |n| format!(".{n:09}"));
+            let sign = if offset < 0 { '-' } else { '+' };
+            let off = offset.unsigned_abs();
+            format!(
+                "{y:04}-{mo:02}-{d:02}T{h:02}:{mi:02}:{s:02}{frac}{sign}{:02}:{:02}",
+                off / 60,
+                off % 60
+            )
+        })
+}
+
+fn any_wire_timestamp() -> impl Strategy<Value = String> {
+    prop_oneof![base64_timestamp(), iso_timestamp()]
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(256))]
+
+    /// Every timestamp the decoder produces encodes, and the result
+    /// decodes again: whatever a file carries, the next save writes one
+    /// that reopens, and saving that rewrites the same bytes.
+    #[test]
+    fn decoded_timestamps_round_trip(
+        expiry in any_wire_timestamp(),
+        created in any_wire_timestamp(),
+        group_modified in any_wire_timestamp(),
+        deleted in any_wire_timestamp(),
+    ) {
+        let xml = format!(
+            "<KeePassFile><Root><Group><UUID>AAAAAAAAAAAAAAAAAAAAAQ==</UUID><Name>R</Name>\
+             <Times><LastModificationTime>{group_modified}</LastModificationTime></Times>\
+             <Entry><UUID>AAAAAAAAAAAAAAAAAAAAAg==</UUID><Times>\
+             <CreationTime>{created}</CreationTime><ExpiryTime>{expiry}</ExpiryTime>\
+             <Expires>True</Expires></Times></Entry></Group>\
+             <DeletedObjects><DeletedObject><UUID>AAAAAAAAAAAAAAAAAAAAAw==</UUID>\
+             <DeletionTime>{deleted}</DeletionTime></DeletedObject></DeletedObjects>\
+             </Root></KeePassFile>"
+        );
+        let decoded = decode_vault(xml.as_bytes()).expect("decoder accepts every generated form");
+        let encoded = encode_vault(&decoded).expect("every decoded timestamp encodes");
+        let again = decode_vault(&encoded).expect("the encoder's output reopens");
+        // Writes are whole seconds, so a fraction read from ISO-8601 is
+        // dropped on the first save; from then on the bytes are a fixed
+        // point.
+        let rewritten = encode_vault(&again).expect("re-encode");
+        prop_assert_eq!(
+            String::from_utf8_lossy(&encoded),
+            String::from_utf8_lossy(&rewritten)
+        );
     }
 }

@@ -29,7 +29,7 @@
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64;
-use chrono::{DateTime, TimeZone as _, Utc};
+use chrono::{DateTime, Utc};
 use quick_xml::Reader;
 use quick_xml::events::{BytesStart, Event};
 use uuid::Uuid;
@@ -38,14 +38,15 @@ use super::reader::XmlError;
 use crate::crypto::InnerStreamCipher;
 use crate::model::{
     Attachment, AutoType, AutoTypeAssociation, Binary, CustomDataItem, CustomField, CustomIcon,
-    DeletedObject, Entry, EntryId, Group, GroupId, MemoryProtection, Meta, Timestamps,
-    UnknownElement, Vault,
+    DeletedObject, Entry, EntryId, Group, GroupId, KDBX_TIMESTAMP_MIN_UNIX_SECS, MemoryProtection,
+    Meta, Timestamps, UnknownElement, Vault, clamp_to_kdbx_range, kdbx_timestamp_from_unix_secs,
 };
 
 /// Seconds between `0001-01-01T00:00:00Z` (KeePass's epoch) and
 /// `1970-01-01T00:00:00Z` (the Unix epoch). Used to convert KDBX4
-/// base64-encoded second counts into `DateTime<Utc>`.
-const SECONDS_FROM_YEAR_ONE_TO_UNIX_EPOCH: i64 = 62_135_596_800;
+/// base64-encoded second counts into `DateTime<Utc>`. KeePass's epoch is
+/// also the earliest instant a KDBX file can hold.
+const SECONDS_FROM_YEAR_ONE_TO_UNIX_EPOCH: i64 = -KDBX_TIMESTAMP_MIN_UNIX_SECS;
 
 // ---------------------------------------------------------------------------
 // Public entry point
@@ -87,6 +88,13 @@ pub fn decode_vault(xml: &[u8]) -> Result<Vault, XmlError> {
 /// [`CustomField`] whose `protected` is `true` holds the *plaintext*
 /// UTF-8 value. The `protected` flag remains `true` to mark the field
 /// as secret for downstream consumers (audit, write-back).
+///
+/// Every timestamp is normalised into KeePass's date domain,
+/// `0001-01-01T00:00:00Z..=9999-12-31T23:59:59Z` (see
+/// [`clamp_to_kdbx_range`]): a value the file carries outside it, which
+/// either wire form can express, is read as the nearest end of that
+/// range. The encoder accepts nothing outside it, so this is what lets a
+/// decoded vault always save to a file that decodes again.
 ///
 /// # Errors
 ///
@@ -2026,6 +2034,17 @@ fn parse_optional_timestamp(
     parse_timestamp(text, element).map(Some)
 }
 
+/// Parse a KeePass timestamp, clamped into the range a KDBX file can hold
+/// ([`clamp_to_kdbx_range`]).
+///
+/// Either wire form can name an instant outside years 1–9999: a KDBX4
+/// base64 second count reaches far past year 9999 (and before year 1),
+/// and an ISO-8601 time with a negative offset late on 9999-12-31 lands
+/// in year 10000 once converted to UTC. Holding such a value would make
+/// the next save write a timestamp that no reader (this one included)
+/// accepts, so the whole file would stop opening. Clamping keeps the file
+/// readable and every later save round-trippable; the value lost is one
+/// no KeePass client can represent anyway.
 fn parse_timestamp(text: &str, element: &'static str) -> Result<DateTime<Utc>, XmlError> {
     let trimmed = text.trim();
     if trimmed.is_empty() {
@@ -2043,7 +2062,7 @@ fn parse_timestamp(text: &str, element: &'static str) -> Result<DateTime<Utc>, X
     // Discriminate on `-` alone — present iff ISO-8601.
     if trimmed.contains('-') {
         return DateTime::parse_from_rfc3339(trimmed)
-            .map(|dt| dt.with_timezone(&Utc))
+            .map(|dt| clamp_to_kdbx_range(dt.with_timezone(&Utc)))
             .map_err(|e| XmlError::InvalidValue {
                 element,
                 detail: format!("not a valid ISO-8601 timestamp: {e}"),
@@ -2060,22 +2079,17 @@ fn parse_timestamp(text: &str, element: &'static str) -> Result<DateTime<Utc>, X
             element,
             detail: format!("expected 8 bytes of seconds, got {}", bytes.len()),
         })?;
-    let secs_since_year_one = i64::from_le_bytes(arr);
-    seconds_to_datetime(secs_since_year_one).ok_or(XmlError::InvalidValue {
-        element,
-        detail: "second count out of representable UTC range".to_owned(),
-    })
+    Ok(seconds_to_datetime(i64::from_le_bytes(arr)))
 }
 
-fn seconds_to_datetime(secs_since_year_one: i64) -> Option<DateTime<Utc>> {
-    // secs_since_year_one is a whole-second count since
-    // 0001-01-01T00:00:00Z. Convert to Unix-epoch seconds, then let
-    // chrono assemble the DateTime.
-    let unix_secs = secs_since_year_one.checked_sub(SECONDS_FROM_YEAR_ONE_TO_UNIX_EPOCH)?;
-    match Utc.timestamp_opt(unix_secs, 0) {
-        chrono::LocalResult::Single(dt) => Some(dt),
-        _ => None,
-    }
+/// A KDBX4 whole-second count since `0001-01-01T00:00:00Z`, clamped into
+/// the range a KDBX file can hold. Every i64 maps to an instant: counts
+/// past chrono's own range are past KDBX's too, so they clamp like any
+/// other out-of-range count.
+fn seconds_to_datetime(secs_since_year_one: i64) -> DateTime<Utc> {
+    kdbx_timestamp_from_unix_secs(
+        secs_since_year_one.saturating_sub(SECONDS_FROM_YEAR_ONE_TO_UNIX_EPOCH),
+    )
 }
 
 /// Parse a KeePass tri-state boolean as written in `<EnableAutoType>` and
@@ -2175,6 +2189,8 @@ fn parse_uuid(text: &str) -> Result<Uuid, XmlError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::model::KDBX_TIMESTAMP_MAX_UNIX_SECS;
+    use chrono::TimeZone as _;
 
     /// A failing `check_meta` stops the decode before a protected value
     /// later in the document is decrypted: here that value is not valid
@@ -4807,6 +4823,50 @@ mod tests {
             dt.to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
             "2018-01-08T00:37:25Z"
         );
+    }
+
+    fn iso(dt: DateTime<Utc>) -> String {
+        dt.to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
+    }
+
+    fn base64_secs(secs_since_year_one: i64) -> String {
+        BASE64.encode(secs_since_year_one.to_le_bytes())
+    }
+
+    /// A KDBX4 second count past 9999-12-31T23:59:59Z (or before year 1),
+    /// up to the extremes of i64, clamps to the nearest instant KDBX can
+    /// hold instead of being held as a year no writer can emit.
+    #[test]
+    fn parse_timestamp_clamps_base64_counts_outside_the_kdbx_range() {
+        let max = "9999-12-31T23:59:59Z";
+        let min = "0001-01-01T00:00:00Z";
+        let year_10000 = KDBX_TIMESTAMP_MAX_UNIX_SECS + 1 + SECONDS_FROM_YEAR_ONE_TO_UNIX_EPOCH;
+        for (secs, expected) in [
+            (year_10000 - 1, max),
+            (year_10000, max),
+            (i64::MAX, max),
+            (0, min),
+            (-1, min),
+            (i64::MIN, min),
+        ] {
+            let dt = parse_timestamp(&base64_secs(secs), "ExpiryTime").expect("decodes");
+            assert_eq!(iso(dt), expected, "count {secs}");
+        }
+    }
+
+    /// An ISO-8601 time whose offset carries it outside years 1–9999 once
+    /// converted to UTC clamps the same way.
+    #[test]
+    fn parse_timestamp_clamps_iso8601_offsets_outside_the_kdbx_range() {
+        for (text, expected) in [
+            ("9999-12-31T23:00:00-05:00", "9999-12-31T23:59:59Z"),
+            ("0001-01-01T00:30:00+01:00", "0001-01-01T00:00:00Z"),
+            ("0000-06-01T00:00:00Z", "0001-01-01T00:00:00Z"),
+            ("9999-12-31T18:59:59-05:00", "9999-12-31T23:59:59Z"),
+        ] {
+            let dt = parse_timestamp(text, "ExpiryTime").expect("decodes");
+            assert_eq!(iso(dt), expected, "{text}");
+        }
     }
 
     #[test]

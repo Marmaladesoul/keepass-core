@@ -7,7 +7,7 @@
 //! `group`, `vault`, `meta`) can share these without one having to
 //! depend on another for what is essentially scalar plumbing.
 
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, TimeZone as _, Utc};
 use thiserror::Error;
 use uuid::Uuid;
 
@@ -203,6 +203,70 @@ pub struct Timestamps {
     /// `<UsageCount>` — number of times a password field has been
     /// copied / displayed. Writers often leave this at 0.
     pub usage_count: u64,
+}
+
+// ---------------------------------------------------------------------------
+// KDBX timestamp range
+// ---------------------------------------------------------------------------
+
+/// The earliest instant a KDBX file can hold, `0001-01-01T00:00:00Z`, in
+/// seconds since the Unix epoch: the start of KeePass's date domain.
+///
+/// KeePass stores times as .NET `DateTime`, whose range is years 1 to
+/// 9999, so no KeePass client can hold an instant outside it. KDBX4's base64 form (an i64 of seconds since year 1) can name
+/// instants far outside it, and ISO-8601 can only carry a four-digit
+/// year, so this crate holds every timestamp inside
+/// [`KDBX_TIMESTAMP_MIN_UNIX_SECS`]`..=`[`KDBX_TIMESTAMP_MAX_UNIX_SECS`]:
+/// the decoder clamps into it ([`clamp_to_kdbx_range`]) and the encoder
+/// refuses anything outside it.
+pub const KDBX_TIMESTAMP_MIN_UNIX_SECS: i64 = -62_135_596_800;
+
+/// The latest whole second a KDBX file can hold, `9999-12-31T23:59:59Z`,
+/// in seconds since the Unix epoch: the end of KeePass's date domain. See
+/// [`KDBX_TIMESTAMP_MIN_UNIX_SECS`].
+pub const KDBX_TIMESTAMP_MAX_UNIX_SECS: i64 = 253_402_300_799;
+
+/// Whether `dt` lies inside the range a KDBX file can hold (see
+/// [`KDBX_TIMESTAMP_MIN_UNIX_SECS`]). Compared at whole-second
+/// resolution, because every KDBX serialisation is whole seconds:
+/// `9999-12-31T23:59:59.5Z` is in range and writes as `…23:59:59Z`.
+#[must_use]
+pub fn is_in_kdbx_range(dt: DateTime<Utc>) -> bool {
+    (KDBX_TIMESTAMP_MIN_UNIX_SECS..=KDBX_TIMESTAMP_MAX_UNIX_SECS).contains(&dt.timestamp())
+}
+
+/// `dt` moved to the nearest instant a KDBX file can hold: unchanged when
+/// [`is_in_kdbx_range`], otherwise `0001-01-01T00:00:00Z` or
+/// `9999-12-31T23:59:59Z`.
+///
+/// The decoder applies this to every timestamp it reads, and the entry
+/// editor's time setters to every time they are given, so a value in the
+/// model always writes back in a form that reads again. Callers that build
+/// model structs directly (from a clock, a database, user input) can apply
+/// it first, since the encoder refuses an out-of-range value rather than
+/// writing it.
+#[must_use]
+pub fn clamp_to_kdbx_range(dt: DateTime<Utc>) -> DateTime<Utc> {
+    if is_in_kdbx_range(dt) {
+        dt
+    } else {
+        kdbx_timestamp_from_unix_secs(dt.timestamp())
+    }
+}
+
+/// The whole second `unix_secs` seconds after the Unix epoch, clamped into
+/// the range a KDBX file can hold (see [`KDBX_TIMESTAMP_MIN_UNIX_SECS`]).
+/// Every `i64` maps to an instant.
+///
+/// # Panics
+///
+/// Never: the clamped value lies inside chrono's representable range.
+#[must_use]
+pub fn kdbx_timestamp_from_unix_secs(unix_secs: i64) -> DateTime<Utc> {
+    let clamped = unix_secs.clamp(KDBX_TIMESTAMP_MIN_UNIX_SECS, KDBX_TIMESTAMP_MAX_UNIX_SECS);
+    Utc.timestamp_opt(clamped, 0)
+        .single()
+        .expect("the KDBX range lies inside chrono's")
 }
 
 // ---------------------------------------------------------------------------

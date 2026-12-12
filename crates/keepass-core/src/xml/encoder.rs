@@ -40,7 +40,9 @@ use quick_xml::events::{BytesEnd, BytesStart, BytesText, Event};
 use super::reader::XmlError;
 use crate::crypto::InnerStreamCipher;
 use crate::model::{
-    AutoType, Binary, CustomDataItem, Entry, Group, MemoryProtection, Meta, UnknownElement, Vault,
+    AutoType, Binary, CustomDataItem, Entry, Group, KDBX_TIMESTAMP_MAX_UNIX_SECS,
+    KDBX_TIMESTAMP_MIN_UNIX_SECS, MemoryProtection, Meta, UnknownElement, Vault, is_in_kdbx_range,
+    kdbx_timestamp_from_unix_secs,
 };
 
 /// Encode a [`Vault`] into a byte-for-byte legal KeePass inner XML
@@ -80,8 +82,11 @@ pub fn encode_vault(vault: &Vault) -> Result<Vec<u8>, XmlError> {
 ///
 /// # Errors
 ///
-/// Returns [`XmlError::Malformed`] only if `quick_xml` refuses to
-/// write a byte (vanishingly unlikely against an in-memory `Vec`).
+/// Returns [`XmlError::Unencodable`] if any timestamp in the vault lies
+/// outside the range a KDBX file can hold (see
+/// [`crate::model::clamp_to_kdbx_range`]), and [`XmlError::Malformed`]
+/// if `quick_xml` refuses to write a byte (vanishingly unlikely against
+/// an in-memory `Vec`).
 pub fn encode_vault_with_cipher(
     vault: &Vault,
     cipher: &mut InnerStreamCipher,
@@ -703,6 +708,23 @@ fn write_optional_timestamp<W: std::io::Write>(
     value: Option<chrono::DateTime<chrono::Utc>>,
 ) -> Result<(), XmlError> {
     if let Some(ts) = value {
+        // Outside years 1–9999 chrono writes a signed, five-plus-digit
+        // year that ISO-8601 readers (ours included) reject, and KeePass
+        // can't hold the instant at all. Refuse rather than write a file
+        // that won't open again.
+        if !is_in_kdbx_range(ts) {
+            return Err(XmlError::Unencodable {
+                element: tag,
+                detail: format!(
+                    "timestamp {} is outside the KDBX range {}..={}",
+                    ts.to_rfc3339_opts(SecondsFormat::Secs, true),
+                    kdbx_timestamp_from_unix_secs(KDBX_TIMESTAMP_MIN_UNIX_SECS)
+                        .to_rfc3339_opts(SecondsFormat::Secs, true),
+                    kdbx_timestamp_from_unix_secs(KDBX_TIMESTAMP_MAX_UNIX_SECS)
+                        .to_rfc3339_opts(SecondsFormat::Secs, true),
+                ),
+            });
+        }
         // Always emit ISO-8601 for now. KDBX4 writers prefer base64
         // ticks, but the decoder accepts both — so either form
         // round-trips. Choosing ISO keeps the output human-readable.
@@ -760,6 +782,68 @@ mod tests {
     fn round_trip(vault: &Vault) -> Vault {
         let bytes = encode_vault(vault).expect("encode");
         decode_vault(&bytes).expect("decode")
+    }
+
+    /// One entry, every timestamp absent, ready for a test to set one.
+    fn vault_with_one_entry() -> Vault {
+        decode_vault(
+            br"<KeePassFile><Root><Group><UUID>AAAAAAAAAAAAAAAAAAAAAQ==</UUID><Name>R</Name>
+<Entry><UUID>AAAAAAAAAAAAAAAAAAAAAg==</UUID></Entry></Group></Root></KeePassFile>",
+        )
+        .expect("decode fixture")
+    }
+
+    fn at(unix_secs: i64, nanos: u32) -> chrono::DateTime<chrono::Utc> {
+        chrono::DateTime::from_timestamp(unix_secs, nanos).expect("in chrono's range")
+    }
+
+    /// A timestamp outside years 1–9999 has no ISO-8601 form any reader
+    /// accepts, so the encoder refuses the vault instead of writing a file
+    /// that won't open again.
+    #[test]
+    fn timestamp_outside_the_kdbx_range_is_refused() {
+        use crate::model::{KDBX_TIMESTAMP_MAX_UNIX_SECS, KDBX_TIMESTAMP_MIN_UNIX_SECS};
+        for ts in [
+            at(KDBX_TIMESTAMP_MAX_UNIX_SECS + 1, 0),
+            at(KDBX_TIMESTAMP_MIN_UNIX_SECS - 1, 0),
+            at(KDBX_TIMESTAMP_MIN_UNIX_SECS - 1, 999_999_999),
+        ] {
+            let mut vault = vault_with_one_entry();
+            let entry = &mut vault.root.entries[0];
+            entry.times.expiry_time = Some(ts);
+            entry.times.expires = true;
+            match encode_vault(&vault) {
+                Err(XmlError::Unencodable { element, .. }) => assert_eq!(element, "ExpiryTime"),
+                other => panic!("{ts:?}: expected Unencodable, got {other:?}"),
+            }
+        }
+    }
+
+    /// The range's own bounds (and a fraction past the upper one, which
+    /// writes as whole seconds) encode and read back.
+    #[test]
+    fn timestamps_at_the_kdbx_bounds_round_trip() {
+        use crate::model::{KDBX_TIMESTAMP_MAX_UNIX_SECS, KDBX_TIMESTAMP_MIN_UNIX_SECS};
+        for (ts, expected) in [
+            (
+                at(KDBX_TIMESTAMP_MAX_UNIX_SECS, 0),
+                at(KDBX_TIMESTAMP_MAX_UNIX_SECS, 0),
+            ),
+            (
+                at(KDBX_TIMESTAMP_MAX_UNIX_SECS, 500_000_000),
+                at(KDBX_TIMESTAMP_MAX_UNIX_SECS, 0),
+            ),
+            (
+                at(KDBX_TIMESTAMP_MIN_UNIX_SECS, 0),
+                at(KDBX_TIMESTAMP_MIN_UNIX_SECS, 0),
+            ),
+        ] {
+            let mut vault = vault_with_one_entry();
+            vault.root.entries[0].times.expiry_time = Some(ts);
+            vault.root.entries[0].times.expires = true;
+            let back = round_trip(&vault);
+            assert_eq!(back.root.entries[0].times.expiry_time, Some(expected));
+        }
     }
 
     #[test]
