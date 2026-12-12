@@ -62,7 +62,7 @@ pub use portable::PortableEntry;
 pub use types::{
     CustomDataItem, EntryId, GroupId, HistoryPolicy, KDBX_TIMESTAMP_MAX_UNIX_SECS,
     KDBX_TIMESTAMP_MIN_UNIX_SECS, ModelError, Timestamps, UnknownElement, clamp_to_kdbx_range,
-    is_in_kdbx_range,
+    is_in_kdbx_range, kdbx_timestamp_from_unix_secs,
 };
 pub use uuid_source::{RandomUuids, SeededUuids, UuidSource};
 pub use vault::{Binary, DeletedObject, Vault};

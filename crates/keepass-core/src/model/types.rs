@@ -7,7 +7,7 @@
 //! `group`, `vault`, `meta`) can share these without one having to
 //! depend on another for what is essentially scalar plumbing.
 
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, TimeZone as _, Utc};
 use thiserror::Error;
 use uuid::Uuid;
 
@@ -239,33 +239,34 @@ pub fn is_in_kdbx_range(dt: DateTime<Utc>) -> bool {
 /// [`is_in_kdbx_range`], otherwise `0001-01-01T00:00:00Z` or
 /// `9999-12-31T23:59:59Z`.
 ///
-/// The decoder applies this to every timestamp it reads, so a value from
-/// a file always writes back in a form that reads again. Callers that
-/// build timestamps themselves (from a clock, a database, user input) can
-/// apply it before handing them to the model, since the encoder refuses
-/// an out-of-range value rather than writing it.
+/// The decoder applies this to every timestamp it reads, and the entry
+/// editor's time setters to every time they are given, so a value in the
+/// model always writes back in a form that reads again. Callers that build
+/// model structs directly (from a clock, a database, user input) can apply
+/// it first, since the encoder refuses an out-of-range value rather than
+/// writing it.
 #[must_use]
 pub fn clamp_to_kdbx_range(dt: DateTime<Utc>) -> DateTime<Utc> {
-    let secs = dt.timestamp();
-    if secs < KDBX_TIMESTAMP_MIN_UNIX_SECS {
-        KDBX_TIMESTAMP_MIN
-    } else if secs > KDBX_TIMESTAMP_MAX_UNIX_SECS {
-        KDBX_TIMESTAMP_MAX
-    } else {
+    if is_in_kdbx_range(dt) {
         dt
+    } else {
+        kdbx_timestamp_from_unix_secs(dt.timestamp())
     }
 }
 
-const KDBX_TIMESTAMP_MIN: DateTime<Utc> = whole_second(KDBX_TIMESTAMP_MIN_UNIX_SECS);
-const KDBX_TIMESTAMP_MAX: DateTime<Utc> = whole_second(KDBX_TIMESTAMP_MAX_UNIX_SECS);
-
-/// Evaluated only in the two consts above, so a bound chrono can't
-/// represent fails the build rather than a call.
-const fn whole_second(unix_secs: i64) -> DateTime<Utc> {
-    match DateTime::from_timestamp(unix_secs, 0) {
-        Some(dt) => dt,
-        None => panic!("KDBX timestamp bound outside chrono's range"),
-    }
+/// The whole second `unix_secs` seconds after the Unix epoch, clamped into
+/// the range a KDBX file can hold (see [`KDBX_TIMESTAMP_MIN_UNIX_SECS`]).
+/// Every `i64` maps to an instant.
+///
+/// # Panics
+///
+/// Never: the clamped value lies inside chrono's representable range.
+#[must_use]
+pub fn kdbx_timestamp_from_unix_secs(unix_secs: i64) -> DateTime<Utc> {
+    let clamped = unix_secs.clamp(KDBX_TIMESTAMP_MIN_UNIX_SECS, KDBX_TIMESTAMP_MAX_UNIX_SECS);
+    Utc.timestamp_opt(clamped, 0)
+        .single()
+        .expect("the KDBX range lies inside chrono's")
 }
 
 // ---------------------------------------------------------------------------

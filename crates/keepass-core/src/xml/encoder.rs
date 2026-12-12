@@ -40,8 +40,9 @@ use quick_xml::events::{BytesEnd, BytesStart, BytesText, Event};
 use super::reader::XmlError;
 use crate::crypto::InnerStreamCipher;
 use crate::model::{
-    AutoType, Binary, CustomDataItem, Entry, Group, MemoryProtection, Meta, UnknownElement, Vault,
-    is_in_kdbx_range,
+    AutoType, Binary, CustomDataItem, Entry, Group, KDBX_TIMESTAMP_MAX_UNIX_SECS,
+    KDBX_TIMESTAMP_MIN_UNIX_SECS, MemoryProtection, Meta, UnknownElement, Vault, is_in_kdbx_range,
+    kdbx_timestamp_from_unix_secs,
 };
 
 /// Encode a [`Vault`] into a byte-for-byte legal KeePass inner XML
@@ -715,8 +716,12 @@ fn write_optional_timestamp<W: std::io::Write>(
             return Err(XmlError::Unencodable {
                 element: tag,
                 detail: format!(
-                    "timestamp {} is outside the KDBX range 0001-01-01T00:00:00Z..=9999-12-31T23:59:59Z",
-                    ts.to_rfc3339_opts(SecondsFormat::Secs, true)
+                    "timestamp {} is outside the KDBX range {}..={}",
+                    ts.to_rfc3339_opts(SecondsFormat::Secs, true),
+                    kdbx_timestamp_from_unix_secs(KDBX_TIMESTAMP_MIN_UNIX_SECS)
+                        .to_rfc3339_opts(SecondsFormat::Secs, true),
+                    kdbx_timestamp_from_unix_secs(KDBX_TIMESTAMP_MAX_UNIX_SECS)
+                        .to_rfc3339_opts(SecondsFormat::Secs, true),
                 ),
             });
         }

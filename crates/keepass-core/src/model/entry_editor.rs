@@ -18,7 +18,7 @@ use chrono::{DateTime, Utc};
 use secrecy::{ExposeSecret, SecretString};
 use uuid::Uuid;
 
-use super::{AutoType, Binary, CustomDataItem, CustomField, Entry};
+use super::{AutoType, Binary, CustomDataItem, CustomField, Entry, clamp_to_kdbx_range};
 
 /// Attach intents staged inside an `edit_entry` closure that
 /// [`crate::kdbx::Kdbx::edit_entry`] applies to the shared
@@ -268,17 +268,22 @@ impl<'a> EntryEditor<'a> {
     /// FFI clock-ownership rule A: the library owns every `*.times.*`
     /// stamp, but the corollary is that different stamps fire under
     /// different operations — reading an entry isn't a touch.
+    ///
+    /// A time outside the range a KDBX file can hold is moved to its
+    /// nearest end ([`clamp_to_kdbx_range`]).
     pub fn set_last_access_time(&mut self, at: Option<DateTime<Utc>>) {
-        self.inner.times.last_access_time = at;
+        self.inner.times.last_access_time = at.map(clamp_to_kdbx_range);
     }
 
     /// Set the entry's expiry. `Some(at)` enables expiry and stamps
     /// the deadline; `None` disables expiry entirely (clearing both
-    /// the `Expires` flag and the stored `ExpiryTime`).
+    /// the `Expires` flag and the stored `ExpiryTime`). A deadline outside
+    /// the range a KDBX file can hold is moved to its nearest end
+    /// ([`clamp_to_kdbx_range`]).
     pub fn set_expiry(&mut self, at: Option<DateTime<Utc>>) {
         if let Some(t) = at {
             self.inner.times.expires = true;
-            self.inner.times.expiry_time = Some(t);
+            self.inner.times.expiry_time = Some(clamp_to_kdbx_range(t));
         } else {
             self.inner.times.expires = false;
             self.inner.times.expiry_time = None;

@@ -175,3 +175,43 @@ fn edit_entry_extended_fields_round_trip_through_save() {
     assert_eq!(secret.value, "JBSWY3DPEHPK3PXP");
     assert!(secret.protected);
 }
+
+/// The editor's time setters move a time outside the range a KDBX file can
+/// hold to its nearest end, so an edit can never leave the vault unsavable.
+#[test]
+fn edit_entry_time_setters_clamp_to_the_kdbx_range() {
+    use keepass_core::model::{KDBX_TIMESTAMP_MAX_UNIX_SECS, KDBX_TIMESTAMP_MIN_UNIX_SECS};
+
+    let path = kdbx4_basic();
+    let password = password_from_sidecar(&path);
+    let composite = CompositeKey::from_password(password.as_bytes());
+    let mut kdbx = Kdbx::<Sealed>::open(&path)
+        .unwrap()
+        .read_header()
+        .unwrap()
+        .unlock(&composite)
+        .unwrap();
+    let root = kdbx.vault().root.id;
+    let id = kdbx.add_entry(root, NewEntry::new("Far")).unwrap();
+
+    let at = |secs| DateTime::<Utc>::from_timestamp(secs, 0).unwrap();
+    kdbx.edit_entry(id, HistoryPolicy::NoSnapshot, |e| {
+        e.set_expiry(Some(at(KDBX_TIMESTAMP_MAX_UNIX_SECS + 1)));
+        e.set_last_access_time(Some(at(KDBX_TIMESTAMP_MIN_UNIX_SECS - 1)));
+    })
+    .unwrap();
+
+    let bytes = kdbx.save_to_bytes().expect("an edited vault always saves");
+    let reopened = Kdbx::<Sealed>::open_from_bytes(bytes)
+        .unwrap()
+        .read_header()
+        .unwrap()
+        .unlock(&composite)
+        .unwrap();
+    let times = &reopened.vault().entry(id).unwrap().times;
+    assert_eq!(times.expiry_time, Some(at(KDBX_TIMESTAMP_MAX_UNIX_SECS)));
+    assert_eq!(
+        times.last_access_time,
+        Some(at(KDBX_TIMESTAMP_MIN_UNIX_SECS))
+    );
+}

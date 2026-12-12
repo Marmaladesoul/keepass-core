@@ -38,9 +38,8 @@ use super::reader::XmlError;
 use crate::crypto::InnerStreamCipher;
 use crate::model::{
     Attachment, AutoType, AutoTypeAssociation, Binary, CustomDataItem, CustomField, CustomIcon,
-    DeletedObject, Entry, EntryId, Group, GroupId, KDBX_TIMESTAMP_MAX_UNIX_SECS,
-    KDBX_TIMESTAMP_MIN_UNIX_SECS, MemoryProtection, Meta, Timestamps, UnknownElement, Vault,
-    clamp_to_kdbx_range,
+    DeletedObject, Entry, EntryId, Group, GroupId, KDBX_TIMESTAMP_MIN_UNIX_SECS, MemoryProtection,
+    Meta, Timestamps, UnknownElement, Vault, clamp_to_kdbx_range, kdbx_timestamp_from_unix_secs,
 };
 
 /// Seconds between `0001-01-01T00:00:00Z` (KeePass's epoch) and
@@ -2088,10 +2087,9 @@ fn parse_timestamp(text: &str, element: &'static str) -> Result<DateTime<Utc>, X
 /// past chrono's own range are past KDBX's too, so they clamp like any
 /// other out-of-range count.
 fn seconds_to_datetime(secs_since_year_one: i64) -> DateTime<Utc> {
-    let unix_secs = secs_since_year_one
-        .saturating_sub(SECONDS_FROM_YEAR_ONE_TO_UNIX_EPOCH)
-        .clamp(KDBX_TIMESTAMP_MIN_UNIX_SECS, KDBX_TIMESTAMP_MAX_UNIX_SECS);
-    DateTime::from_timestamp(unix_secs, 0).expect("the KDBX range lies inside chrono's")
+    kdbx_timestamp_from_unix_secs(
+        secs_since_year_one.saturating_sub(SECONDS_FROM_YEAR_ONE_TO_UNIX_EPOCH),
+    )
 }
 
 /// Parse a KeePass tri-state boolean as written in `<EnableAutoType>` and
@@ -2191,6 +2189,7 @@ fn parse_uuid(text: &str) -> Result<Uuid, XmlError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::model::KDBX_TIMESTAMP_MAX_UNIX_SECS;
     use chrono::TimeZone as _;
 
     /// A failing `check_meta` stops the decode before a protected value
