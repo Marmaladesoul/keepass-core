@@ -340,9 +340,14 @@ fn decode_argon2(
     // Upper bound matches the effective ceiling of every Argon2
     // implementation we've seen: the RustCrypto `argon2` crate (which we
     // call into) and KeePassXC's Botan backend both take a `u32` rounds
-    // value. Catching it here means a hostile file with `I = u64::MAX`
-    // fails fast at parse time rather than after the user has typed a
-    // password — and prevents a "spend an hour computing Argon2" DoS.
+    // value. Catching it here means a file with `I = u64::MAX` fails at
+    // parse time rather than inside the KDF. It is a representability
+    // limit, not a cost limit: `u32::MAX` passes would still run far
+    // longer than any unlock should, and the lower bound of 1 is
+    // Argon2's own minimum, not a strength floor. A caller opening files
+    // it didn't write should judge the parameters' cost before
+    // unlocking (`Kdbx::<HeaderRead>::header` exposes them), and can
+    // raise weak ones with `Kdbx::rekey_with_kdf`; `rekey` keeps them.
     let iterations = dict.get_u64("I").ok_or(KdfParamsError::Missing("I"))?;
     if iterations == 0 {
         return Err(KdfParamsError::OutOfRange {
@@ -359,7 +364,9 @@ fn decode_argon2(
 
     // M = memory in bytes (u64).
     //
-    // Lower bound: 8 KiB (Argon2's own minimum, also KeePassXC's floor).
+    // Lower bound: 8 KiB (Argon2's own minimum, also KeePassXC's floor);
+    // like the iterations floor, a minimum the algorithm accepts, not a
+    // strength floor.
     // Upper bound: the memory-in-KiB value must fit in a u32, because
     // the RustCrypto `argon2` crate (and KeePassXC's Botan backend)
     // both take `u32` KiB. Express the cap in *KiB space* so the
@@ -370,8 +377,12 @@ fn decode_argon2(
     // edits — bumping the bytes constant by even 1024 silently widens
     // the accepted KiB range past `u32::MAX`.
     //
-    // Without this cap, a hostile file requesting e.g. 100 GiB would
-    // OOM-kill the host before any password check could run.
+    // This is the most the Argon2 implementations can be asked for,
+    // about 4 TiB, so it rejects only values they couldn't represent.
+    // It does not stop a file asking for more memory than the host has
+    // (100 GiB, say), which the KDF would try to allocate before any
+    // password check could run. Bounding that to what a device can
+    // afford is the caller's policy: see the iterations note above.
     let memory_bytes = dict.get_u64("M").ok_or(KdfParamsError::Missing("M"))?;
     if memory_bytes < 8 * 1024 {
         return Err(KdfParamsError::OutOfRange {

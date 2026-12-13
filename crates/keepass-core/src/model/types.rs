@@ -270,6 +270,98 @@ pub fn kdbx_timestamp_from_unix_secs(unix_secs: i64) -> DateTime<Utc> {
 }
 
 // ---------------------------------------------------------------------------
+// KDBX text
+// ---------------------------------------------------------------------------
+
+/// Whether `c` can appear in a KDBX file's element text: XML 1.0's `Char`
+/// production, which is tab, line feed, carriage return, and everything
+/// from U+0020 up except U+FFFE and U+FFFF. (Surrogates can't occur in a
+/// Rust `char`.)
+///
+/// XML 1.0 has no escape for the others (most C0 controls), and a strict
+/// reader refuses a whole document that holds one, so KeePass and KeePassXC
+/// leave them out on save. This crate keeps every plain text value inside
+/// this set: the decoder drops the others as it reads (see
+/// [`retain_kdbx_text`]), and the encoder leaves them out as it writes.
+/// Protected values are exempt: they are stored as base64, so any
+/// character survives.
+#[must_use]
+pub fn is_kdbx_text_char(c: char) -> bool {
+    matches!(c, '\t' | '\n' | '\r') || (c >= ' ' && c != '\u{FFFE}' && c != '\u{FFFF}')
+}
+
+/// Turn `s`, in place, into what a KDBX file's element text reads back as:
+/// every line break as `\n` (XML 1.0 end-of-line normalisation, which
+/// every reader applies), and without the characters a file can't hold
+/// (see [`is_kdbx_text_char`]). The decoder applies this to all the text
+/// it reads.
+///
+/// Callers that keep their own copy of vault text (a database, an index)
+/// can apply this, or [`crate::model::Vault::retain_kdbx_text`], so their
+/// copy matches what a saved file reads back as.
+pub fn retain_kdbx_text(s: &mut String) {
+    // Drop first, then normalise: the encoder leaves the dropped
+    // characters out and a reader normalises what is left, so a `\r` and
+    // `\n` either side of a dropped character read back as one line break.
+    s.retain(is_kdbx_text_char);
+    if s.contains('\r') {
+        *s = normalise_xml_line_endings(std::mem::take(s));
+    }
+}
+
+/// Whether `s` is already KDBX text: [`retain_kdbx_text`] would leave it
+/// unchanged. The encoder refuses a key (a custom field's name, a custom
+/// data item's key) that isn't, so callers can check a key with this
+/// before it enters a vault.
+#[must_use]
+pub fn is_kdbx_text(s: &str) -> bool {
+    !s.contains('\r') && s.chars().all(is_kdbx_text_char)
+}
+
+/// XML 1.0 §2.11 end-of-line normalisation. Translates the two-byte
+/// sequence `\r\n` and any standalone `\r` (not followed by `\n`) to
+/// a single `\n`. All other characters pass through unchanged.
+pub(crate) fn normalise_xml_line_endings(s: String) -> String {
+    if !s.contains('\r') {
+        return s;
+    }
+    let mut out = String::with_capacity(s.len());
+    let mut prev_was_cr = false;
+    for c in s.chars() {
+        match c {
+            '\r' => {
+                out.push('\n');
+                prev_was_cr = true;
+            }
+            '\n' if prev_was_cr => {
+                // Collapse `\r\n` — `\n` already pushed when we saw `\r`.
+                prev_was_cr = false;
+            }
+            _ => {
+                out.push(c);
+                prev_was_cr = false;
+            }
+        }
+    }
+    out
+}
+
+/// Split a raw `<Tags>` string into individual tag values.
+///
+/// KeePass writers are inconsistent: the reference KeePass 2.x source
+/// uses `;` as the canonical separator, but some clients (KeePassXC
+/// among them) emit `,`. We accept either interchangeably. Empty and
+/// whitespace-only segments are dropped; surrounding whitespace on each
+/// tag is trimmed.
+pub(crate) fn parse_tags(raw: &str) -> Vec<String> {
+    raw.split([';', ','])
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned)
+        .collect()
+}
+
+// ---------------------------------------------------------------------------
 // UnknownElement
 // ---------------------------------------------------------------------------
 

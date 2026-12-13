@@ -39,7 +39,8 @@ use crate::crypto::InnerStreamCipher;
 use crate::model::{
     Attachment, AutoType, AutoTypeAssociation, Binary, CustomDataItem, CustomField, CustomIcon,
     DeletedObject, Entry, EntryId, Group, GroupId, KDBX_TIMESTAMP_MIN_UNIX_SECS, MemoryProtection,
-    Meta, Timestamps, UnknownElement, Vault, clamp_to_kdbx_range, kdbx_timestamp_from_unix_secs,
+    Meta, Timestamps, UnknownElement, Vault, clamp_to_kdbx_range, is_kdbx_text_char,
+    kdbx_timestamp_from_unix_secs, retain_kdbx_text, types::parse_tags,
 };
 
 /// Seconds between `0001-01-01T00:00:00Z` (KeePass's epoch) and
@@ -264,7 +265,7 @@ fn read_group<R: std::io::BufRead>(
                             continue;
                         }
                         "Entry" => {
-                            let entry = read_entry(reader, buf, cipher)?;
+                            let entry = read_entry(reader, buf, cipher, EntryKind::Live)?;
                             group.entries.push(entry);
                             continue;
                         }
@@ -360,15 +361,11 @@ fn read_group<R: std::io::BufRead>(
             // empty-element shorthand for a content-free field. Nested
             // `Empty` events (depth > 0) are unreachable in practice:
             // unknown subtrees are drained by `capture_unknown_subtree`.
-            //
-            // Typed children that appear self-closing (e.g.
-            // `<CustomData/>`) are absorbed as no-ops — the typed slot
-            // is already at its empty default. Routing them here would
-            // duplicate emission on save: the typed encoder writes one
-            // element, `write_unknown_xml` re-emits the captured stub.
+            // Singleton typed children are absorbed instead; see
+            // "Self-closing typed children".
             Ok(Event::Empty(e)) if depth == 0 => {
                 let name = tag_name(&e)?;
-                if name != "CustomData" {
+                if !is_group_singleton_child(&name) {
                     let unknown = capture_unknown_empty(e)?;
                     group.unknown_xml.push(unknown);
                 }
@@ -401,6 +398,7 @@ fn read_entry<R: std::io::BufRead>(
     reader: &mut Reader<R>,
     buf: &mut Vec<u8>,
     cipher: &mut InnerStreamCipher,
+    kind: EntryKind,
 ) -> Result<Entry, XmlError> {
     let mut entry = Entry {
         id: EntryId(Uuid::nil()),
@@ -515,7 +513,13 @@ fn read_entry<R: std::io::BufRead>(
                             // protected values share the same document-
                             // continuous keystream, so we recurse into
                             // them to keep the inner-stream cipher in sync
-                            // for every following entry.
+                            // for every following entry. A snapshot's own
+                            // <History> may hold no snapshots: see
+                            // `nested_history_error`.
+                            if kind == EntryKind::HistorySnapshot {
+                                skip_empty_history(reader, buf)?;
+                                continue;
+                            }
                             entry.history = read_history_entries(reader, buf, cipher)?;
                             continue;
                         }
@@ -545,7 +549,7 @@ fn read_entry<R: std::io::BufRead>(
             // unaffected.
             Ok(Event::Empty(e)) if depth == 0 => {
                 let name = tag_name(&e)?;
-                if name != "CustomData" {
+                if !is_entry_singleton_child(&name) {
                     let unknown = capture_unknown_empty(e)?;
                     entry.unknown_xml.push(unknown);
                 }
@@ -565,16 +569,56 @@ fn read_entry<R: std::io::BufRead>(
     }
 }
 
+/// Which kind of `<Entry>` [`read_entry`] is reading.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum EntryKind {
+    /// An entry in a group.
+    Live,
+    /// A snapshot inside an entry's `<History>`.
+    HistorySnapshot,
+}
+
+/// The error for a non-empty `<History>` inside a history snapshot.
+///
+/// No KeePass writer nests history: a snapshot is a past version of
+/// one entry, not an entry with versions of its own. Accepting the
+/// nesting would also let `<Entry><History><Entry><History>…` recurse
+/// once per level with no bound, and a few kilobytes of it would
+/// overflow the stack, which aborts the process rather than failing
+/// the decode. An empty `<History>` inside a snapshot holds nothing and
+/// recurses nowhere, so it is absorbed.
+fn nested_history_error() -> XmlError {
+    XmlError::Malformed("<History> inside a history snapshot".to_owned())
+}
+
+/// Consume a `<History>` met inside a history snapshot, refusing it if it
+/// holds any element (see [`nested_history_error`]). Reads no entry, so it
+/// never recurses.
+fn skip_empty_history<R: std::io::BufRead>(
+    reader: &mut Reader<R>,
+    buf: &mut Vec<u8>,
+) -> Result<(), XmlError> {
+    loop {
+        match reader.read_event_into(buf) {
+            Err(e) => return Err(XmlError::Malformed(e.to_string())),
+            Ok(Event::Start(_) | Event::Empty(_)) => return Err(nested_history_error()),
+            Ok(Event::End(_)) => return Ok(()),
+            Ok(Event::Eof) => {
+                return Err(XmlError::Malformed("EOF inside <History>".to_owned()));
+            }
+            _ => {}
+        }
+        buf.clear();
+    }
+}
+
 /// Consume a `<History>` block, reading each child `<Entry>` through
 /// the full entry parser so the inner-stream cipher keystream advances
 /// for every protected value inside the snapshot. Returns the snapshots
 /// in source order (typically oldest → newest).
 ///
-/// KeePass does not nest history (a history snapshot does not itself
-/// have a `<History>` child in any writer we've observed), but the
-/// decoder does not enforce this — if a snapshot does carry its own
-/// `<History>`, that nested history lands on the snapshot's `history`
-/// field like any other.
+/// A snapshot whose own `<History>` isn't empty is refused with
+/// [`XmlError::Malformed`]; see [`nested_history_error`].
 fn read_history_entries<R: std::io::BufRead>(
     reader: &mut Reader<R>,
     buf: &mut Vec<u8>,
@@ -588,7 +632,7 @@ fn read_history_entries<R: std::io::BufRead>(
             Ok(Event::Start(e)) => {
                 let name = tag_name(&e)?;
                 if depth == 0 && name == "Entry" {
-                    snapshots.push(read_entry(reader, buf, cipher)?);
+                    snapshots.push(read_entry(reader, buf, cipher, EntryKind::HistorySnapshot)?);
                     continue;
                 }
                 depth += 1;
@@ -633,7 +677,7 @@ fn read_string_kv<R: std::io::BufRead>(
                 if depth == 0 {
                     match name.as_str() {
                         "Key" => {
-                            key = read_text(reader, buf)?;
+                            key = read_key(reader, buf)?;
                             continue;
                         }
                         "Value" => {
@@ -834,8 +878,47 @@ fn assign_well_known_field(entry: &mut Entry, key: &str, value: String, protecte
 /// containing literal CR characters (Windows / classic-Mac line
 /// endings, paste from Word, etc.) round-trip as different bytes
 /// through this decoder than through spec-compliant readers like
-/// libxml2-backed parsers.
+/// libxml2-backed parsers. Character references are normalised too, so
+/// every line break in the model is `\n` however the file wrote it.
+///
+/// Characters a KDBX file can't hold (see
+/// [`crate::model::is_kdbx_text_char`]) are dropped, whether written raw or
+/// as a character reference such as `&#xB;`. Both steps are
+/// [`retain_kdbx_text`], so the model holds what a save and reopen would.
+/// A protected value's text is base64, so this never touches its
+/// plaintext.
 fn read_text<R: std::io::BufRead>(
+    reader: &mut Reader<R>,
+    buf: &mut Vec<u8>,
+) -> Result<String, XmlError> {
+    let mut text = read_raw_text(reader, buf)?;
+    retain_kdbx_text(&mut text);
+    Ok(text)
+}
+
+/// Read a key (a `<String>` or custom data `<Key>`) as [`read_text`] does,
+/// but refuse one holding a character a KDBX file can't, rather than drop
+/// it: dropping could turn `Password&#x1;` into `Password` and let its
+/// value replace the entry's password, or merge two keys into one. Line
+/// breaks are still normalised. The encoder refuses such a key too.
+fn read_key<R: std::io::BufRead>(
+    reader: &mut Reader<R>,
+    buf: &mut Vec<u8>,
+) -> Result<String, XmlError> {
+    let mut key = read_raw_text(reader, buf)?;
+    if !key.chars().all(is_kdbx_text_char) {
+        return Err(XmlError::InvalidValue {
+            element: "Key",
+            detail: "key holds characters XML 1.0 doesn't allow".to_owned(),
+        });
+    }
+    retain_kdbx_text(&mut key);
+    Ok(key)
+}
+
+/// Collect an element's text, entity and character references resolved,
+/// leaving the reader past its close tag. No normalisation.
+fn read_raw_text<R: std::io::BufRead>(
     reader: &mut Reader<R>,
     buf: &mut Vec<u8>,
 ) -> Result<String, XmlError> {
@@ -847,7 +930,7 @@ fn read_text<R: std::io::BufRead>(
             Ok(Event::Start(_)) => depth += 1,
             Ok(Event::End(_)) => {
                 if depth == 0 {
-                    return Ok(normalise_xml_line_endings(collected));
+                    return Ok(collected);
                 }
                 depth -= 1;
             }
@@ -873,43 +956,75 @@ fn read_text<R: std::io::BufRead>(
     }
 }
 
-/// XML 1.0 §2.11 end-of-line normalisation. Translates the two-byte
-/// sequence `\r\n` and any standalone `\r` (not followed by `\n`) to
-/// a single `\n`. All other characters pass through unchanged.
-///
-/// Buffers the trailing-CR state across the entire input so a `\r\n`
-/// pair never escapes intact even if it straddles internal chunk
-/// boundaries — defensively sound, though `read_text` collects all
-/// text into a single `String` before calling this.
-fn normalise_xml_line_endings(s: String) -> String {
-    if !s.contains('\r') {
-        return s;
-    }
-    let mut out = String::with_capacity(s.len());
-    let mut prev_was_cr = false;
-    for c in s.chars() {
-        match c {
-            '\r' => {
-                out.push('\n');
-                prev_was_cr = true;
-            }
-            '\n' if prev_was_cr => {
-                // Collapse `\r\n` — `\n` already pushed when we saw `\r`.
-                prev_was_cr = false;
-            }
-            _ => {
-                out.push(c);
-                prev_was_cr = false;
-            }
-        }
-    }
-    out
-}
-
 fn tag_name(e: &BytesStart<'_>) -> Result<String, XmlError> {
     std::str::from_utf8(e.name().as_ref())
         .map(ToOwned::to_owned)
         .map_err(|err| XmlError::Malformed(err.to_string()))
+}
+
+// ---------------------------------------------------------------------------
+// Self-closing typed children
+// ---------------------------------------------------------------------------
+//
+// A self-closing `<Foo/>` is the same element as `<Foo></Foo>`. For a
+// child the reader models as a single typed value, its typed slot
+// already holds the empty value, so the self-closing form is absorbed
+// as a no-op. Capturing it into `unknown_xml` instead would make the
+// stub shadow the typed value on save: the encoder writes the typed
+// element (or omits it while empty), then re-emits the stub after it,
+// and a reader that takes the last occurrence reads the stub. Children
+// that repeat (`<Group>`, `<Entry>`, `<String>`, `<Binary>`,
+// `<Association>`) are not single values, so their self-closing forms
+// are still captured. Each list below names the singleton children its
+// reader's Start arm handles; keep them in step.
+
+/// Singleton typed children of `<Group>` (see [`read_group`]).
+fn is_group_singleton_child(name: &str) -> bool {
+    matches!(
+        name,
+        "UUID"
+            | "Name"
+            | "Notes"
+            | "Times"
+            | "IsExpanded"
+            | "DefaultAutoTypeSequence"
+            | "EnableAutoType"
+            | "EnableSearching"
+            | "CustomData"
+            | "PreviousParentGroup"
+            | "LastTopVisibleEntry"
+            | "CustomIconUUID"
+            | "IconID"
+    )
+}
+
+/// Singleton typed children of `<Entry>` (see [`read_entry`]).
+fn is_entry_singleton_child(name: &str) -> bool {
+    matches!(
+        name,
+        "UUID"
+            | "Times"
+            | "Tags"
+            | "ForegroundColor"
+            | "BackgroundColor"
+            | "OverrideURL"
+            | "CustomIconUUID"
+            | "IconID"
+            | "CustomData"
+            | "QualityCheck"
+            | "PreviousParentGroup"
+            | "AutoType"
+            | "History"
+    )
+}
+
+/// Singleton typed children of `<Meta>` (see [`read_meta`]).
+fn is_meta_singleton_child(name: &str) -> bool {
+    is_known_meta_text_field(name)
+        || matches!(
+            name,
+            "Binaries" | "MemoryProtection" | "CustomData" | "CustomIcons"
+        )
 }
 
 /// Capture an unknown depth-0 `<Start>…</End>` subtree from a
@@ -966,6 +1081,13 @@ fn capture_unknown_subtree<R: std::io::BufRead>(
             }
             Ok(Event::Text(t)) => {
                 out.write_event(Event::Text(t))
+                    .map_err(|e| XmlError::Malformed(e.to_string()))?;
+            }
+            // quick-xml reports `&amp;`, `&#xD;` and the like as their own
+            // event between two text events; re-emit each unchanged, or
+            // "R&amp;D" would come back as "RD".
+            Ok(Event::GeneralRef(r)) => {
+                out.write_event(Event::GeneralRef(r))
                     .map_err(|e| XmlError::Malformed(e.to_string()))?;
             }
             Ok(Event::CData(t)) => {
@@ -1144,15 +1266,11 @@ fn read_one_deleted_object<R: std::io::BufRead>(
                 }
                 depth += 1;
             }
-            // Self-closing unknown child — capture unless it is a name the
-            // typed encoder ALWAYS writes. `write_deleted_objects` emits
-            // `<UUID>` unconditionally, so a self-closing `<UUID/>` would
-            // double-emit; absorb it as a no-op. `<DeletionTime>` is
-            // written only when present, so its self-closing form is
-            // captured.
+            // Self-closing unknown child — capture unless it is a singleton
+            // typed child; see "Self-closing typed children".
             Ok(Event::Empty(e)) if depth == 0 => {
                 let name = tag_name(&e)?;
-                if name != "UUID" {
+                if !matches!(name.as_str(), "UUID" | "DeletionTime") {
                     let unknown = capture_unknown_empty(e)?;
                     unknown_xml.push(unknown);
                 }
@@ -1229,56 +1347,10 @@ fn read_meta<R: std::io::BufRead>(
                 depth += 1;
             }
             // Self-closing unknown child at top level — see the matching
-            // comment in `read_group`. Two classes of name are absorbed
-            // as no-ops here instead of being captured, so they don't
-            // shadow-emit from `unknown_xml` after the typed encoder has
-            // already written the element:
-            //
-            //   1. the four nested-structured typed children
-            //      (`<Binaries/>`, `<MemoryProtection/>`,
-            //      `<CustomData/>`, `<CustomIcons/>`), handled by
-            //      dedicated readers in the Start arm; and
-            //   2. the scalar Meta fields `write_meta` emits
-            //      UNCONDITIONALLY (`<Generator>`, `<DatabaseName>`,
-            //      `<DatabaseDescription>`, `<DefaultUserName>`,
-            //      `<MaintenanceHistoryDays>`, `<RecycleBinEnabled>`,
-            //      `<MasterKeyChangeRec>`, `<MasterKeyChangeForce>`,
-            //      `<HistoryMaxItems>`, `<HistoryMaxSize>`). Note the
-            //      three via `write_optional_text_element`, which despite
-            //      its name ALWAYS emits (it exists to collapse "absent"
-            //      and "present-but-empty" to one shape) — so they carry
-            //      the same double-emit risk as the plain always-written
-            //      scalars, not the skip-if-empty exemption below.
-            //
-            // Capturing a self-closing form of any always-written name
-            // would double-emit on save: once from the typed encoder,
-            // once re-emitted from the captured stub. The genuinely
-            // skip-if-empty scalars (`<Color>`, `<HeaderHash>`,
-            // `<RecycleBinUUID>`, the `*Changed` timestamps, …) are
-            // deliberately NOT excluded — the typed encoder omits them
-            // when empty/absent, so capturing their self-closing form is
-            // the only way they survive a round-trip and it carries no
-            // double-emit risk. Mirrors the
-            // AutoType/Association/DeletedObject empty-capture guards.
+            // comment in `read_group`.
             Ok(Event::Empty(e)) if depth == 0 => {
                 let name = tag_name(&e)?;
-                if !matches!(
-                    name.as_str(),
-                    "Binaries"
-                        | "MemoryProtection"
-                        | "CustomData"
-                        | "CustomIcons"
-                        | "Generator"
-                        | "DatabaseName"
-                        | "DatabaseDescription"
-                        | "DefaultUserName"
-                        | "MaintenanceHistoryDays"
-                        | "RecycleBinEnabled"
-                        | "MasterKeyChangeRec"
-                        | "MasterKeyChangeForce"
-                        | "HistoryMaxItems"
-                        | "HistoryMaxSize"
-                ) {
+                if !is_meta_singleton_child(&name) {
                     let unknown = capture_unknown_empty(e)?;
                     meta.unknown_xml.push(unknown);
                 }
@@ -1351,18 +1423,15 @@ fn read_auto_type<R: std::io::BufRead>(
                 depth += 1;
             }
             // Self-closing unknown child at top level — capture unless it
-            // is a name the typed encoder ALWAYS writes. `write_auto_type`
-            // emits `<Enabled>` and `<DataTransferObfuscation>`
-            // unconditionally, so routing a self-closing form of either
-            // into `unknown_xml` would double-emit on save (once typed,
-            // once from the captured stub); absorb them as no-ops.
-            // `<DefaultSequence>` (written only when non-empty) and
-            // `<Association>` (only ever emitted from the typed
-            // `associations` list) carry no double-emit risk, so their
-            // self-closing forms are captured.
+            // is a singleton typed child; see "Self-closing typed
+            // children". `<Association>` repeats, so its self-closing
+            // form is still captured.
             Ok(Event::Empty(e)) if depth == 0 => {
                 let name = tag_name(&e)?;
-                if !matches!(name.as_str(), "Enabled" | "DataTransferObfuscation") {
+                if !matches!(
+                    name.as_str(),
+                    "Enabled" | "DataTransferObfuscation" | "DefaultSequence"
+                ) {
                     let unknown = capture_unknown_empty(e)?;
                     at.unknown_xml.push(unknown);
                 }
@@ -1420,11 +1489,8 @@ fn read_auto_type_association<R: std::io::BufRead>(
                 }
                 depth += 1;
             }
-            // Self-closing unknown child — capture unless it is a name the
-            // typed encoder ALWAYS writes. `write_auto_type` emits both
-            // `<Window>` and `<KeystrokeSequence>` unconditionally for
-            // every association, so a self-closing form of either would
-            // double-emit on save; absorb those as no-ops.
+            // Self-closing unknown child — capture unless it is a singleton
+            // typed child; see "Self-closing typed children".
             Ok(Event::Empty(e)) if depth == 0 => {
                 let name = tag_name(&e)?;
                 if !matches!(name.as_str(), "Window" | "KeystrokeSequence") {
@@ -1616,7 +1682,11 @@ fn read_custom_data_item<R: std::io::BufRead>(
             Ok(Event::Start(e)) => {
                 let name = tag_name(&e)?;
                 if depth == 0 {
-                    let text = read_text(reader, buf)?;
+                    let text = if name == "Key" {
+                        read_key(reader, buf)?
+                    } else {
+                        read_text(reader, buf)?
+                    };
                     match name.as_str() {
                         "Key" => key = Some(text),
                         "Value" => value = Some(text),
@@ -1772,10 +1842,22 @@ fn parse_binary_attributes(e: &BytesStart<'_>) -> Result<(u32, bool), XmlError> 
             b"ID" => {
                 let s = std::str::from_utf8(&a.value)
                     .map_err(|err| XmlError::Malformed(err.to_string()))?;
-                id = Some(s.parse::<u32>().map_err(|e| XmlError::InvalidValue {
+                let parsed = s.parse::<u32>().map_err(|e| XmlError::InvalidValue {
                     element: "Binary",
                     detail: format!("ID is not a non-negative integer: {e}"),
-                })?);
+                })?;
+                // Checked here, before the payload is read or
+                // decompressed: the ID alone sets the pool's length.
+                if parsed > super::MAX_KDBX3_BINARY_POOL_ID {
+                    return Err(XmlError::InvalidValue {
+                        element: "Binary",
+                        detail: format!(
+                            "ID {parsed} exceeds the maximum binary pool ID {}",
+                            super::MAX_KDBX3_BINARY_POOL_ID
+                        ),
+                    });
+                }
+                id = Some(parsed);
             }
             b"Compressed" => {
                 let s = std::str::from_utf8(&a.value)
@@ -1839,7 +1921,9 @@ fn decode_kdbx3_binary(text: &str, compressed: bool) -> Result<Binary, XmlError>
 }
 
 /// Insert a [`Binary`] at position `id`, growing the pool with empty
-/// placeholders as needed so that `pool[id]` is a valid index.
+/// placeholders as needed so that `pool[id]` is a valid index. `id` is
+/// at most [`super::MAX_KDBX3_BINARY_POOL_ID`]: [`parse_binary_attributes`]
+/// refuses a larger one.
 fn insert_binary_at(pool: &mut Vec<Binary>, id: u32, bin: Binary) {
     let idx = id as usize;
     if idx >= pool.len() {
@@ -2119,21 +2203,6 @@ fn parse_bool(text: &str, element: &'static str) -> Result<bool, XmlError> {
     }
 }
 
-/// Split a raw `<Tags>` string into individual tag values.
-///
-/// KeePass writers are inconsistent: the reference KeePass 2.x source
-/// uses `;` as the canonical separator, but some clients (KeePassXC
-/// among them) emit `,`. We accept either interchangeably. Empty and
-/// whitespace-only segments are dropped; surrounding whitespace on each
-/// tag is trimmed.
-fn parse_tags(raw: &str) -> Vec<String> {
-    raw.split([';', ','])
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(ToOwned::to_owned)
-        .collect()
-}
-
 /// Parse a `<PreviousParentGroup>` payload into an `Option<GroupId>`.
 /// Empty string or nil UUID both map to `None`, matching the KeePass
 /// convention that "no previous parent" is written as either.
@@ -2190,6 +2259,7 @@ fn parse_uuid(text: &str) -> Result<Uuid, XmlError> {
 mod tests {
     use super::*;
     use crate::model::KDBX_TIMESTAMP_MAX_UNIX_SECS;
+    use crate::model::types::normalise_xml_line_endings;
     use chrono::TimeZone as _;
 
     /// A failing `check_meta` stops the decode before a protected value
@@ -2291,6 +2361,257 @@ mod tests {
             matches!(err, XmlError::Malformed(ref s) if s.contains("nesting exceeds")),
             "expected nesting-depth error, got: {err:?}"
         );
+    }
+
+    /// Wrap one `<Entry>` body in a minimal document.
+    fn doc_with_entry(entry_body: &str) -> String {
+        format!(
+            "<KeePassFile><Meta><Generator>G</Generator></Meta><Root><Group>\
+             <UUID>AAAAAAAAAAAAAAAAAAAAAA==</UUID><Name>R</Name>\
+             <Entry><UUID>AAAAAAAAAAAAAAAAAAAAAQ==</UUID>{entry_body}</Entry>\
+             </Group></Root></KeePassFile>"
+        )
+    }
+
+    #[test]
+    fn history_inside_a_history_snapshot_is_refused() {
+        let xml = doc_with_entry(
+            "<History><Entry><UUID>AAAAAAAAAAAAAAAAAAAAAQ==</UUID>\
+             <History><Entry><UUID>AAAAAAAAAAAAAAAAAAAAAQ==</UUID></Entry></History>\
+             </Entry></History>",
+        );
+        let err = decode_vault(xml.as_bytes()).unwrap_err();
+        assert!(
+            matches!(err, XmlError::Malformed(ref s) if s.contains("<History> inside a history snapshot")),
+            "expected nested-history error, got: {err:?}"
+        );
+    }
+
+    /// Any element in a snapshot's `<History>` is refused, not dropped.
+    #[test]
+    fn non_empty_history_inside_a_snapshot_is_refused() {
+        let xml = doc_with_entry(
+            "<History><Entry><UUID>AAAAAAAAAAAAAAAAAAAAAQ==</UUID>\
+             <History><Ext>data</Ext></History></Entry></History>",
+        );
+        let err = decode_vault(xml.as_bytes()).unwrap_err();
+        assert!(
+            matches!(err, XmlError::Malformed(ref s) if s.contains("<History> inside a history snapshot")),
+            "expected nested-history error, got: {err:?}"
+        );
+    }
+
+    /// A key holding a character XML 1.0 doesn't allow is refused, not
+    /// cleaned: cleaning `Password&#x1;` would let its value replace the
+    /// entry's password.
+    #[test]
+    fn a_key_that_isnt_kdbx_text_is_refused() {
+        let field = doc_with_entry(
+            "<String><Key>Password</Key><Value>real</Value></String>\
+             <String><Key>Password&#x1;</Key><Value>other</Value></String>",
+        );
+        let custom_data = doc_with_entry(
+            "<CustomData><Item><Key>k&#x1;</Key><Value>v</Value></Item></CustomData>",
+        );
+        for xml in [field, custom_data] {
+            match decode_vault(xml.as_bytes()) {
+                Err(XmlError::InvalidValue { element, .. }) => assert_eq!(element, "Key"),
+                other => panic!("expected InvalidValue, got {other:?}"),
+            }
+        }
+    }
+
+    /// Without the refusal, every `<Entry><History>` level recursed once
+    /// more, and this many levels overflowed the stack, which aborts the
+    /// whole test process rather than failing this test.
+    #[test]
+    fn deeply_nested_history_is_refused_without_recursing() {
+        let levels = 200_000;
+        let mut body = String::new();
+        for _ in 0..levels {
+            body.push_str("<History><Entry><UUID>AAAAAAAAAAAAAAAAAAAAAQ==</UUID>");
+        }
+        for _ in 0..levels {
+            body.push_str("</Entry></History>");
+        }
+        let err = decode_vault(doc_with_entry(&body).as_bytes()).unwrap_err();
+        assert!(
+            matches!(err, XmlError::Malformed(ref s) if s.contains("<History> inside a history snapshot")),
+            "expected nested-history error, got: {err:?}"
+        );
+    }
+
+    /// An empty `<History>` inside a snapshot, in either form, holds
+    /// nothing and recurses nowhere, so it is absorbed rather than refused.
+    #[test]
+    fn empty_history_inside_a_snapshot_is_absorbed() {
+        for nested in ["<History/>", "<History></History>", "<History>\n</History>"] {
+            let xml = doc_with_entry(&format!(
+                "<History><Entry><UUID>AAAAAAAAAAAAAAAAAAAAAQ==</UUID>{nested}</Entry>\
+                 <Entry><UUID>AAAAAAAAAAAAAAAAAAAAAQ==</UUID></Entry></History>"
+            ));
+            let vault = decode_vault(xml.as_bytes()).expect(nested);
+            let history = &vault.root.entries[0].history;
+            assert_eq!(history.len(), 2, "{nested}");
+            assert_eq!(history[0].history.len(), 0);
+            assert!(
+                history[0].unknown_xml.is_empty(),
+                "{:?}",
+                history[0].unknown_xml
+            );
+        }
+    }
+
+    /// Wrap a KDBX3 `<Meta><Binaries>` body in a minimal document.
+    fn doc_with_binaries(binaries_body: &str) -> String {
+        format!(
+            "<KeePassFile><Meta><Generator>G</Generator><Binaries>{binaries_body}</Binaries></Meta>\
+             <Root><Group><UUID>AAAAAAAAAAAAAAAAAAAAAA==</UUID><Name>R</Name></Group></Root>\
+             </KeePassFile>"
+        )
+    }
+
+    /// Before the cap, this one element grew the pool to four billion
+    /// placeholders (about 128 GiB).
+    #[test]
+    fn binary_pool_id_above_the_cap_is_refused() {
+        // The just-over-the-cap case comes first: without the cap it
+        // decodes, so the test fails before reaching the huge ID.
+        for element in [
+            format!(
+                r#"<Binary ID="{}">AA==</Binary>"#,
+                crate::xml::MAX_KDBX3_BINARY_POOL_ID + 1
+            ),
+            r#"<Binary ID="4294967295"/>"#.to_owned(),
+        ] {
+            let err = decode_vault(doc_with_binaries(&element).as_bytes()).unwrap_err();
+            assert!(
+                matches!(
+                    err,
+                    XmlError::InvalidValue { element: "Binary", ref detail }
+                        if detail.contains("exceeds the maximum binary pool ID")
+                ),
+                "{element}: expected pool-ID error, got: {err:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn binary_pool_id_at_the_cap_is_accepted() {
+        let max = crate::xml::MAX_KDBX3_BINARY_POOL_ID;
+        let vault = decode_vault(
+            doc_with_binaries(&format!(r#"<Binary ID="{max}">AQI=</Binary>"#)).as_bytes(),
+        )
+        .expect("decode");
+        assert_eq!(vault.binaries.len(), max as usize + 1);
+        assert_eq!(vault.binaries[max as usize].data, [1, 2]);
+    }
+
+    /// quick-xml reports an entity reference as its own event, and the
+    /// unknown-subtree capture used to drop it: "R&amp;D" saved as "RD".
+    #[test]
+    fn entity_references_in_unknown_elements_survive_a_round_trip() {
+        let xml = br"<KeePassFile>
+  <Meta><Generator>G</Generator><MetaExt>R&amp;D &lt;x&gt; &#x263A;</MetaExt></Meta>
+  <Root><Group>
+    <UUID>AAAAAAAAAAAAAAAAAAAAAA==</UUID><Name>R</Name>
+    <Tags>R&amp;D;ops</Tags>
+  </Group></Root>
+</KeePassFile>";
+        let once = decode_vault(xml).expect("decode");
+        let bytes = crate::xml::encoder::encode_vault(&once).expect("encode");
+        let twice = decode_vault(&bytes).expect("re-decode");
+        let raw = |els: &[UnknownElement], tag: &str| {
+            let el = els.iter().find(|u| u.tag == tag).expect(tag);
+            String::from_utf8(el.raw_xml.clone()).expect("utf8")
+        };
+        for vault in [&once, &twice] {
+            assert_eq!(
+                raw(&vault.meta.unknown_xml, "MetaExt"),
+                "<MetaExt>R&amp;D &lt;x&gt; &#x263A;</MetaExt>"
+            );
+            assert_eq!(
+                raw(&vault.root.unknown_xml, "Tags"),
+                "<Tags>R&amp;D;ops</Tags>"
+            );
+        }
+    }
+
+    /// A self-closing singleton typed child (`<Tags/>`, `<OverrideURL/>`,
+    /// `<Color/>`, …) is the typed field's empty value, not an unknown
+    /// element. Captured as unknown, the stub was written again after the
+    /// typed element once the field had a value, so the saved file held
+    /// two of it and a last-wins reader saw the empty one.
+    #[test]
+    fn self_closing_singleton_typed_children_are_not_captured_as_unknown() {
+        let xml = br"<KeePassFile>
+  <Meta><Generator>G</Generator><Color/><RecycleBinUUID/><DatabaseNameChanged/></Meta>
+  <Root><Group>
+    <UUID>AAAAAAAAAAAAAAAAAAAAAA==</UUID><Name>R</Name>
+    <Notes/><DefaultAutoTypeSequence/><EnableAutoType/><LastTopVisibleEntry/>
+    <Entry>
+      <UUID>AAAAAAAAAAAAAAAAAAAAAQ==</UUID>
+      <Tags/><OverrideURL/><ForegroundColor/><BackgroundColor/><Times/><AutoType/>
+      <History>
+        <Entry><UUID>AAAAAAAAAAAAAAAAAAAAAQ==</UUID>
+          <AutoType><DefaultSequence/><Association><Window/><KeystrokeSequence>{USERNAME}</KeystrokeSequence></Association></AutoType>
+        </Entry>
+      </History>
+    </Entry>
+  </Group>
+  <DeletedObjects><DeletedObject><UUID>AAAAAAAAAAAAAAAAAAAAAg==</UUID><DeletionTime/></DeletedObject></DeletedObjects>
+  </Root>
+</KeePassFile>";
+        let mut vault = decode_vault(xml).expect("decode");
+        assert!(
+            vault.meta.unknown_xml.is_empty(),
+            "{:?}",
+            vault.meta.unknown_xml
+        );
+        assert!(
+            vault.root.unknown_xml.is_empty(),
+            "{:?}",
+            vault.root.unknown_xml
+        );
+        let entry = &vault.root.entries[0];
+        assert!(entry.unknown_xml.is_empty(), "{:?}", entry.unknown_xml);
+        let snap_at = &entry.history[0].auto_type;
+        assert!(snap_at.unknown_xml.is_empty(), "{:?}", snap_at.unknown_xml);
+        assert_eq!(snap_at.associations[0].unknown_xml.len(), 0);
+        assert_eq!(vault.deleted_objects[0].unknown_xml.len(), 0);
+
+        // Give the fields values: each must be written exactly once.
+        vault.meta.color = "#FF0000".to_owned();
+        vault.root.notes = "group notes".to_owned();
+        let entry = &mut vault.root.entries[0];
+        entry.tags = vec!["work".to_owned()];
+        entry.override_url = "cmd://x".to_owned();
+        let bytes = crate::xml::encoder::encode_vault(&vault).expect("encode");
+        let s = std::str::from_utf8(&bytes).expect("utf8");
+        for tag in ["Color", "Notes", "Tags", "OverrideURL"] {
+            let n =
+                s.matches(&format!("<{tag}>")).count() + s.matches(&format!("<{tag}/>")).count();
+            assert_eq!(n, 1, "<{tag}> written {n} times in {s}");
+        }
+        let again = decode_vault(&bytes).expect("re-decode");
+        assert_eq!(again.root.entries[0].tags, ["work"]);
+        assert_eq!(again.root.entries[0].override_url, "cmd://x");
+    }
+
+    /// Plain text drops what a KDBX file can't hold, raw or referenced, so
+    /// the model matches what a save and reopen would give. A protected
+    /// value is base64 in the file, so its plaintext keeps every character.
+    #[test]
+    fn plain_text_drops_characters_a_kdbx_file_cannot_hold() {
+        use base64::Engine as _;
+        let protected = base64::engine::general_purpose::STANDARD.encode("p\u{0B}w");
+        let xml = doc_with_entry(&format!(
+            "<String><Key>Title</Key><Value>A\u{0B}B&#xB;C&#x1;</Value></String>\
+             <String><Key>Password</Key><Value Protected=\"True\">{protected}</Value></String>"
+        ));
+        let entry = &decode_vault(xml.as_bytes()).expect("decode").root.entries[0];
+        assert_eq!(entry.title, "ABC");
+        assert_eq!(entry.password, "p\u{0B}w");
     }
 
     #[test]
@@ -5044,10 +5365,9 @@ mod tests {
         assert_eq!(entry.notes, "line1\nline2\nline3");
     }
 
-    /// Character references (`&#xD;`, `&#xA;`, `&#xD;&#xA;`) decode to
-    /// raw bytes via `quick-xml`'s `unescape`, then the same §2.11
-    /// normalisation applies — so the user-facing output is a single
-    /// `\n` regardless of how the source authored the line break.
+    /// Character references (`&#xD;`, `&#xA;`, `&#xD;&#xA;`) are
+    /// normalised like literal line breaks, so the model's notes hold a
+    /// single `\n` however the source wrote the line break.
     #[test]
     fn notes_with_character_references_normalises() {
         let xml = "<KeePassFile>\

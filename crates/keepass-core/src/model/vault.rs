@@ -5,7 +5,8 @@
 use chrono::{DateTime, Utc};
 use uuid::Uuid;
 
-use super::{Entry, Group, GroupId, Meta, UnknownElement};
+use super::types::parse_tags;
+use super::{CustomDataItem, Entry, Group, GroupId, Meta, UnknownElement, retain_kdbx_text};
 
 /// The root vault type (format-agnostic).
 ///
@@ -32,6 +33,41 @@ pub struct Vault {
 }
 
 impl Vault {
+    /// Drop, in place, every character a KDBX file can't hold from every
+    /// plain text value in the vault, history included: what a save then
+    /// reopen of this vault reads back. See
+    /// [`crate::model::is_kdbx_text_char`].
+    ///
+    /// Protected values (an entry's password and its protected custom
+    /// fields) are left alone: they are stored as base64, so any character
+    /// survives. Captured unknown XML is left alone too, as opaque bytes.
+    /// So are keys (custom-field names and custom data keys): cleaning one
+    /// could make it collide with another key, or with `Title` or
+    /// `Password`, so the codec refuses a key that isn't already KDBX text
+    /// (see [`crate::model::is_kdbx_text`]) instead of cleaning it.
+    ///
+    /// For callers that compare a vault they built themselves against one
+    /// decoded from a file, such as a client merging its own database's
+    /// copy with a peer's: both then hold the same text.
+    pub fn retain_kdbx_text(&mut self) {
+        let meta = &mut self.meta;
+        for s in [
+            &mut meta.generator,
+            &mut meta.database_name,
+            &mut meta.database_description,
+            &mut meta.default_username,
+            &mut meta.color,
+            &mut meta.header_hash,
+        ] {
+            retain_kdbx_text(s);
+        }
+        retain_custom_data_text(&mut meta.custom_data);
+        for icon in &mut meta.custom_icons {
+            retain_kdbx_text(&mut icon.name);
+        }
+        retain_group_text(&mut self.root);
+    }
+
     /// Total entry count across the whole vault.
     #[must_use]
     pub fn total_entries(&self) -> usize {
@@ -278,5 +314,63 @@ impl Binary {
     #[must_use]
     pub fn new(data: Vec<u8>, protected: bool) -> Self {
         Self { data, protected }
+    }
+}
+
+fn retain_group_text(group: &mut Group) {
+    retain_kdbx_text(&mut group.name);
+    retain_kdbx_text(&mut group.notes);
+    retain_kdbx_text(&mut group.default_auto_type_sequence);
+    retain_custom_data_text(&mut group.custom_data);
+    for entry in &mut group.entries {
+        retain_entry_text(entry);
+    }
+    for child in &mut group.groups {
+        retain_group_text(child);
+    }
+}
+
+fn retain_entry_text(entry: &mut Entry) {
+    // `password` is always written protected, so it is not touched.
+    for s in [
+        &mut entry.title,
+        &mut entry.username,
+        &mut entry.url,
+        &mut entry.notes,
+        &mut entry.foreground_color,
+        &mut entry.background_color,
+        &mut entry.override_url,
+        &mut entry.auto_type.default_sequence,
+    ] {
+        retain_kdbx_text(s);
+    }
+    for field in &mut entry.custom_fields {
+        if !field.protected {
+            retain_kdbx_text(&mut field.value);
+        }
+    }
+    // Tags are written joined with `;` and read back split, trimmed, and
+    // with empty ones dropped.
+    if !entry.tags.is_empty() {
+        let mut joined = entry.tags.join(";");
+        retain_kdbx_text(&mut joined);
+        entry.tags = parse_tags(&joined);
+    }
+    for attachment in &mut entry.attachments {
+        retain_kdbx_text(&mut attachment.name);
+    }
+    for assoc in &mut entry.auto_type.associations {
+        retain_kdbx_text(&mut assoc.window);
+        retain_kdbx_text(&mut assoc.keystroke_sequence);
+    }
+    retain_custom_data_text(&mut entry.custom_data);
+    for snapshot in &mut entry.history {
+        retain_entry_text(snapshot);
+    }
+}
+
+fn retain_custom_data_text(items: &mut [CustomDataItem]) {
+    for item in items {
+        retain_kdbx_text(&mut item.value);
     }
 }

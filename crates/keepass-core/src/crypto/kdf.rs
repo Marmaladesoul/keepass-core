@@ -78,10 +78,13 @@ pub fn derive_transformed_key(
 ///
 /// The KDBX outer header (KDBX3) and the VarDictionary entry (KDBX4) both
 /// store `rounds` as a `u64`, so a hostile file can request `u64::MAX`
-/// rounds and pin a CPU forever during unlock. KeePassXC tops out around
-/// 600 million rounds for a ~1 s derivation; capping at `u32::MAX` (≈4.3
-/// billion) leaves headroom over every realistic user-chosen value while
-/// rejecting the obvious DoS shape at parse-into-KDF time.
+/// rounds and pin a CPU for centuries during unlock. Capping at
+/// `u32::MAX` (≈4.3 billion) leaves headroom over every realistic
+/// user-chosen value and rules out that extreme, but it is not a cost
+/// limit: `u32::MAX` rounds still takes minutes on current hardware.
+/// Nor is there a floor beyond 1 round. A caller opening files it
+/// didn't write should judge the cost before unlocking; see the KDF
+/// parameter notes in `format::kdf_params`.
 pub const MAX_AES_KDF_ROUNDS: u64 = u32::MAX as u64;
 
 fn aes_kdf(
