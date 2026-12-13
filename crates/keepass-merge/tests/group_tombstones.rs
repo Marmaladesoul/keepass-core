@@ -133,3 +133,24 @@ fn local_group_delete_still_wins_over_an_untouched_remote_copy() {
     assert!(!group_present(&merged));
     assert!(group_tombstoned(&merged));
 }
+
+#[test]
+fn a_group_renamed_on_the_other_copy_after_the_delete_stays() {
+    // Both copies hold the empty group. The remote renamed it on day 20,
+    // after a delete recorded on day 10. The group's own edit time is
+    // only reconciled after the merge, so the verdict must use the later
+    // of the two sides' times, or this copy (still at day 1) would drop
+    // a group the other copy keeps.
+    let local = vault_with_group(vec![]);
+    let mut remote = vault_with_group(vec![]);
+    let g = &mut remote.root.groups[0];
+    g.name = "Renamed".into();
+    g.times = times(20);
+    remote
+        .deleted_objects
+        .push(DeletedObject::new(Uuid::from_u128(GROUP), Some(at(10))));
+
+    let merged = merge_into(local, &remote);
+    assert!(group_present(&merged), "renamed-after-delete group dropped");
+    assert!(!group_tombstoned(&merged));
+}

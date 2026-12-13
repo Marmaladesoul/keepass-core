@@ -91,8 +91,10 @@ impl<'a> BinaryPoolRemap<'a> {
     /// addresses no binary in `remote_binaries` (or the local pool can't
     /// address another slot): the attachment has no payload on the side
     /// it came from, and the caller must not install it. The content hash
-    /// already treats such a reference as absent, so dropping it keeps
-    /// the merged entry consistent with how it was classified.
+    /// skips such a reference too. (One divergence remains for a malformed
+    /// entry that repeats an attachment name: the hash lets a dangling first
+    /// occurrence claim the name, while dropping it here lets a later
+    /// same-name attachment through.)
     #[must_use]
     pub(crate) fn rebind_one(&mut self, att: &mut Attachment) -> bool {
         if let Some(new_id) = self.translate(att.ref_id) {
@@ -149,9 +151,7 @@ impl<'a> BinaryPoolRemap<'a> {
                 // Indices that don't fit in `u32` aren't addressable on
                 // the KDBX wire (`<Binary Ref="N"/>` is a u32), so skip
                 // them rather than substitute `u32::MAX` and corrupt
-                // later lookups. Matches the existing
-                // skip-malformed-records posture documented on
-                // `rebind`.
+                // later lookups.
                 let Some(idx_u32) = u32_from_usize(i) else {
                     continue;
                 };
@@ -169,10 +169,9 @@ impl<'a> BinaryPoolRemap<'a> {
         } else {
             // Same overflow posture: if `local_binaries.len()` won't fit
             // in `u32`, we can't address the new slot on disk — refuse
-            // to push and skip this attachment. `?` propagates the
-            // `None` into `translate`'s caller, which leaves the
-            // attachment's ref unchanged (matching the documented
-            // skip-malformed posture on `rebind`).
+            // to push. `?` propagates the `None` into `rebind_one`,
+            // which then drops the attachment rather than leave a ref
+            // that would address the wrong local binary.
             let new_idx = u32_from_usize(self.local_binaries.len())?;
             self.local_binaries.push(remote_bin.clone());
             local_index.insert(key, new_idx);
@@ -189,8 +188,8 @@ fn u32_from_usize(n: usize) -> Option<u32> {
     // that size are not a realistic vault, but the prior implementation
     // substituted `u32::MAX` for any oversize index — silently corrupting
     // every subsequent lookup that landed on the sentinel. Returning
-    // `Option<u32>` lets callers propagate the overflow into their
-    // existing skip-malformed-records flow instead.
+    // `Option<u32>` lets callers propagate the overflow: `rebind_one`
+    // then drops the attachment.
     debug_assert!(
         u32::try_from(n).is_ok(),
         "binary-pool index exceeds u32::MAX — refusing to truncate",

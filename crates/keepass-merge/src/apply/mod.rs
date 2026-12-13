@@ -90,7 +90,7 @@ pub fn apply_merge(
     // occurred when this returns Err; caller can fix and retry.
     validate_resolution(outcome, resolution)?;
 
-    // Vault-meta merge: spec §2.1 per-field LWW / min / grow-only-set
+    // Vault-meta merge: spec §2.1 per-field LWW / max / grow-only-set
     // rules. Runs before the structural passes because none of the
     // downstream steps read from `local.meta`, but several of the
     // settings (`HistoryMaxItems`, `RecycleBinUUID`, the custom-icon
@@ -240,7 +240,7 @@ pub fn apply_merge(
     // Now that every entry is placed and both sides' tombstones are
     // unioned, drop each tombstoned group with nothing live under it and
     // keep (scrubbing the tombstone of) any that still holds content.
-    materialize_group_tombstones(local_root, local_tombstones);
+    materialize_group_tombstones(local_root, local_tombstones, &remote.root);
 
     Ok(())
 }

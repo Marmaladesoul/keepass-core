@@ -72,7 +72,7 @@ pub(crate) fn merge_meta(local: &mut Meta, remote: &Meta) {
 /// Apply the spec §2.1 per-field rules to the **scalar** `Meta` facets only —
 /// the user-edited surfaces (name / description / default-username /
 /// recycle-bin config), the settings-arbitrated block, master-key provenance,
-/// and the privacy-conservative history caps. Does NOT touch the custom-icon
+/// and the history caps (the more generous wins). Does NOT touch the custom-icon
 /// pool or the vault-level custom-data map; `merge_meta` is this plus those
 /// two.
 ///

@@ -274,14 +274,20 @@ pub(super) fn take_later_group_metadata(local: &mut Group, remote: &Group) {
 /// entries were placed, dropped entries created or edited under it after
 /// the delete together with the group, with no tombstone for them.
 /// Deciding from the merged tree is a pure function of the converged
-/// state, so both replicas reach the same verdict.
-pub(super) fn materialize_group_tombstones(root: &mut Group, tombstones: &mut Vec<DeletedObject>) {
+/// state, so both replicas reach the same verdict. The group's edit time
+/// is the later of the two sides' (`remote_root` supplies remote's), since
+/// group times are only reconciled after `apply_merge` returns.
+pub(super) fn materialize_group_tombstones(
+    root: &mut Group,
+    tombstones: &mut Vec<DeletedObject>,
+    remote_root: &Group,
+) {
     let deleted_at: HashMap<Uuid, Option<chrono::DateTime<chrono::Utc>>> =
         tombstones.iter().map(|t| (t.uuid, t.deleted_at)).collect();
     let mut kept: HashSet<Uuid> = HashSet::new();
     // The root is never dropped; settle its subtree.
     root.groups
-        .retain_mut(|child| settle_tombstoned_group(child, &deleted_at, &mut kept));
+        .retain_mut(|child| settle_tombstoned_group(child, &deleted_at, remote_root, &mut kept));
     tombstones.retain(|t| !kept.contains(&t.uuid));
 }
 
@@ -290,11 +296,12 @@ pub(super) fn materialize_group_tombstones(root: &mut Group, tombstones: &mut Ve
 fn settle_tombstoned_group(
     group: &mut Group,
     deleted_at: &HashMap<Uuid, Option<chrono::DateTime<chrono::Utc>>>,
+    remote_root: &Group,
     kept: &mut HashSet<Uuid>,
 ) -> bool {
     group
         .groups
-        .retain_mut(|child| settle_tombstoned_group(child, deleted_at, kept));
+        .retain_mut(|child| settle_tombstoned_group(child, deleted_at, remote_root, kept));
     let Some(&deleted) = deleted_at.get(&group.id.0) else {
         return true;
     };
@@ -302,9 +309,15 @@ fn settle_tombstoned_group(
     // something under this group survives. The edit check keeps the
     // conservative posture: a group edited after the delete (or with
     // either time unknown) stays.
+    let edited = advance_only_max(
+        group.times.last_modification_time,
+        remote_root
+            .group(group.id)
+            .and_then(|g| g.times.last_modification_time),
+    );
     let alive = !group.entries.is_empty()
         || !group.groups.is_empty()
-        || conservative_edit_wins(group.times.last_modification_time, deleted);
+        || conservative_edit_wins(edited, deleted);
     if alive {
         kept.insert(group.id.0);
     }
