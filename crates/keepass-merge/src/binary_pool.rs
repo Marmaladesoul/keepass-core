@@ -23,7 +23,7 @@
 
 use std::collections::HashMap;
 
-use keepass_core::model::{Attachment, Binary};
+use keepass_core::model::{Attachment, Binary, Entry};
 
 use crate::hash::sha256;
 
@@ -77,19 +77,62 @@ impl<'a> BinaryPoolRemap<'a> {
     /// Rewrite every `ref_id` in `attachments` from a remote-pool index
     /// to the corresponding local-pool index, importing as needed.
     ///
-    /// Attachments whose `ref_id` is out of bounds in `remote_binaries`
-    /// are left unchanged. That mirrors the existing apply-step posture
-    /// of skipping malformed records rather than failing the whole
-    /// merge — a corrupt ref in one entry shouldn't block the rest of
-    /// the merge from succeeding. The unchanged ref will then either
-    /// happen to address a valid local binary (rare) or surface as a
-    /// read-time skip downstream (matches today's behaviour).
-    pub(crate) fn rebind(&mut self, attachments: &mut [Attachment]) {
-        for att in attachments {
-            if let Some(new_id) = self.translate(att.ref_id) {
-                att.ref_id = new_id;
-            }
+    /// An attachment whose `ref_id` addresses nothing in
+    /// `remote_binaries` is dropped (see [`Self::rebind_one`]). Left in
+    /// place, its stale index would address whatever binary sits at that
+    /// slot of the *local* pool, i.e. another entry's attachment.
+    pub(crate) fn rebind(&mut self, attachments: &mut Vec<Attachment>) {
+        attachments.retain_mut(|att| self.rebind_one(att));
+    }
+
+    /// Rebind one remote-sourced attachment into the local pool.
+    ///
+    /// Returns `false`, leaving `att` untouched, when its `ref_id`
+    /// addresses no binary in `remote_binaries` (or the local pool can't
+    /// address another slot): the attachment has no payload on the side
+    /// it came from, and the caller must not install it. The content hash
+    /// skips such a reference too. (One divergence remains for a malformed
+    /// entry that repeats an attachment name: the hash lets a dangling first
+    /// occurrence claim the name, while dropping it here lets a later
+    /// same-name attachment through.)
+    #[must_use]
+    pub(crate) fn rebind_one(&mut self, att: &mut Attachment) -> bool {
+        if let Some(new_id) = self.translate(att.ref_id) {
+            att.ref_id = new_id;
+            true
+        } else {
+            tracing::warn!(
+                target: "keys.sync.merge",
+                event = "dangling_attachment_ref",
+                ref_id = att.ref_id,
+                remote_pool_len = self.remote_binaries.len(),
+                "Dropped a remote attachment whose reference addresses no binary"
+            );
+            false
         }
+    }
+
+    /// Rebind a remote-sourced entry in place: its own attachments and
+    /// every history record's. Call once per entry, per the idempotency
+    /// contract on the type.
+    pub(crate) fn rebind_entry(&mut self, entry: &mut Entry) {
+        self.rebind(&mut entry.attachments);
+        for record in &mut entry.history {
+            self.rebind(&mut record.attachments);
+        }
+    }
+
+    /// Clone a remote-sourced history list with every record rebound into
+    /// the local pool (history records hold no nested history per KDBX).
+    pub(crate) fn rebound_history(&mut self, history: &[Entry]) -> Vec<Entry> {
+        history
+            .iter()
+            .map(|h| {
+                let mut clone = h.clone();
+                self.rebind(&mut clone.attachments);
+                clone
+            })
+            .collect()
     }
 
     fn translate(&mut self, remote_ref_id: u32) -> Option<u32> {
@@ -108,9 +151,7 @@ impl<'a> BinaryPoolRemap<'a> {
                 // Indices that don't fit in `u32` aren't addressable on
                 // the KDBX wire (`<Binary Ref="N"/>` is a u32), so skip
                 // them rather than substitute `u32::MAX` and corrupt
-                // later lookups. Matches the existing
-                // skip-malformed-records posture documented on
-                // `rebind`.
+                // later lookups.
                 let Some(idx_u32) = u32_from_usize(i) else {
                     continue;
                 };
@@ -128,10 +169,9 @@ impl<'a> BinaryPoolRemap<'a> {
         } else {
             // Same overflow posture: if `local_binaries.len()` won't fit
             // in `u32`, we can't address the new slot on disk — refuse
-            // to push and skip this attachment. `?` propagates the
-            // `None` into `translate`'s caller, which leaves the
-            // attachment's ref unchanged (matching the documented
-            // skip-malformed posture on `rebind`).
+            // to push. `?` propagates the `None` into `rebind_one`,
+            // which then drops the attachment rather than leave a ref
+            // that would address the wrong local binary.
             let new_idx = u32_from_usize(self.local_binaries.len())?;
             self.local_binaries.push(remote_bin.clone());
             local_index.insert(key, new_idx);
@@ -148,8 +188,8 @@ fn u32_from_usize(n: usize) -> Option<u32> {
     // that size are not a realistic vault, but the prior implementation
     // substituted `u32::MAX` for any oversize index — silently corrupting
     // every subsequent lookup that landed on the sentinel. Returning
-    // `Option<u32>` lets callers propagate the overflow into their
-    // existing skip-malformed-records flow instead.
+    // `Option<u32>` lets callers propagate the overflow: `rebind_one`
+    // then drops the attachment.
     debug_assert!(
         u32::try_from(n).is_ok(),
         "binary-pool index exceeds u32::MAX — refusing to truncate",
@@ -220,14 +260,18 @@ mod tests {
     }
 
     #[test]
-    fn out_of_bounds_remote_ref_id_left_unchanged() {
-        let mut local = Vec::new();
+    fn out_of_bounds_remote_ref_id_is_dropped() {
+        // Left in place, ref 1 would address the *local* pool's second
+        // binary: another entry's attachment.
+        let mut local = vec![bin(b"mine-0", false), bin(b"mine-1", false)];
         let remote = vec![bin(b"only", false)];
         let mut remap = BinaryPoolRemap::new(&mut local, &remote);
-        let mut atts = vec![att("dangling", 99)];
+        let mut atts = vec![att("dangling", 1), att("good", 0)];
         remap.rebind(&mut atts);
-        assert_eq!(atts[0].ref_id, 99, "malformed ref left as-is");
-        assert!(local.is_empty(), "no binary imported for bad ref");
+        assert_eq!(atts.len(), 1, "dangling ref dropped: {atts:?}");
+        assert_eq!(atts[0].name, "good");
+        assert_eq!(local[atts[0].ref_id as usize].data, b"only");
+        assert_eq!(local.len(), 3, "only the addressable binary imported");
     }
 
     #[test]

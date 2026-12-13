@@ -81,3 +81,41 @@ fn pruned_records_dont_resurrect_after_sync_with_unaware_peer() {
         "quota-pruned records must not resurrect from an unaware peer"
     );
 }
+
+#[test]
+fn a_zero_history_cap_on_one_copy_does_not_trim_the_other_copys_history() {
+    // A consumer prunes every entry's history to the merged caps after a
+    // merge. A copy that arrives with both caps at 0 (another client set
+    // "no history") must not drain the history the other copy keeps: the
+    // merge takes the more generous cap, so the prune is a no-op.
+    let titles = ["v0", "v1", "v2"];
+    for zeroed_side_is_local in [true, false] {
+        let mut local = vault_with_history(&titles);
+        let mut remote = vault_with_history(&titles);
+        let zeroed = if zeroed_side_is_local {
+            &mut local
+        } else {
+            &mut remote
+        };
+        zeroed.meta.history_max_items = 0;
+        zeroed.meta.history_max_size = 0;
+
+        let outcome = merge(&local, &remote).expect("merge");
+        apply_merge(&mut local, &remote, &outcome, &Resolution::default()).expect("apply");
+
+        let (max_items, max_size) = (local.meta.history_max_items, local.meta.history_max_size);
+        let pruned = prune_history_with_tombstones(
+            local.root.entries.first_mut().unwrap(),
+            max_items,
+            max_size,
+            &[],
+            TombstoneReason::QuotaTrim,
+            None,
+            ts(2026, 5, 24),
+        )
+        .expect("prune");
+
+        assert_eq!(pruned, 0, "zeroed side is local: {zeroed_side_is_local}");
+        assert_eq!(local.root.entries[0].history.len(), titles.len());
+    }
+}

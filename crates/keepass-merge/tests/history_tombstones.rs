@@ -511,3 +511,75 @@ fn reconcile_without_tombstones_is_a_noop() {
         [] as [keepass_merge::HistoryTombstone; 0]
     );
 }
+
+// ---------------------------------------------------------------------------
+// The tombstone pre-pass hashes attachment-bearing records with the
+// local binary pool.
+// ---------------------------------------------------------------------------
+
+/// One entry whose history holds two records from the same second that
+/// differ only in an attachment: `plain` has none, `with_att` carries
+/// one from the vault's pool.
+fn vault_with_same_second_attachment_twins() -> Vault {
+    use keepass_core::model::{Attachment, Binary};
+    let mut v = vault_with_entry(1, "current", (2026, 5, 1), &[("v", (2026, 1, 1))]);
+    v.binaries = vec![Binary::new(b"payload".to_vec(), false)];
+    let e = first_entry_mut(&mut v);
+    let mut with_att = e.history[0].clone();
+    with_att.attachments = vec![Attachment::new("doc.txt", 0)];
+    e.history.push(with_att);
+    v
+}
+
+fn attachment_counts(e: &Entry) -> Vec<usize> {
+    e.history.iter().map(|h| h.attachments.len()).collect()
+}
+
+#[test]
+fn tombstoning_the_plain_twin_keeps_its_attachment_bearing_twin() {
+    // Both copies tombstone the attachment-free record. The entry is
+    // otherwise identical on both sides, so it routes to no bucket and
+    // only the pre-pass touches it: it must keep the attachment-bearing
+    // record, the only copy of that attachment version.
+    let mut local = vault_with_same_second_attachment_twins();
+    let bins = local.binaries.clone();
+    let e = first_entry_mut(&mut local);
+    let plain = e.history[0].clone();
+    add_history_tombstone(
+        e,
+        &plain,
+        &bins,
+        TombstoneReason::QuotaTrim,
+        None,
+        ts(2026, 5, 2),
+    )
+    .expect("tombstone");
+    let remote = local.clone();
+
+    let merged = merge_into(local, &remote);
+    assert_eq!(attachment_counts(first_entry(&merged)), vec![1]);
+}
+
+#[test]
+fn tombstoning_the_attachment_bearing_twin_drops_it_in_the_pre_pass() {
+    // The remote copy tombstoned the attachment-bearing record; local
+    // still holds it. The pre-pass must match the tombstone (its hash
+    // covers the attachment payload) and drop the record.
+    let local = vault_with_same_second_attachment_twins();
+    let mut remote = local.clone();
+    let bins = remote.binaries.clone();
+    let e = first_entry_mut(&mut remote);
+    let with_att = e.history[1].clone();
+    add_history_tombstone(
+        e,
+        &with_att,
+        &bins,
+        TombstoneReason::UserDelete,
+        None,
+        ts(2026, 5, 2),
+    )
+    .expect("tombstone");
+
+    let merged = merge_into(local, &remote);
+    assert_eq!(attachment_counts(first_entry(&merged)), vec![0]);
+}

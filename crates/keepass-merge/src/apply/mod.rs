@@ -59,9 +59,9 @@ use resolution::{
     apply_merged_tags, validate_resolution,
 };
 use tree::{
-    EntryWinner, apply_group_tree, build_merged_entry, reconcile_entry_timestamps_recursive,
-    reconcile_group_timestamps_recursive, union_history_tombstones_across_entries,
-    union_tombstones,
+    EntryWinner, apply_group_tree, build_merged_entry, materialize_group_tombstones,
+    reconcile_entry_timestamps_recursive, reconcile_group_timestamps_recursive,
+    union_history_tombstones_across_entries, union_tombstones,
 };
 
 /// Mutate `local` in place by applying `outcome` and `resolution`'s
@@ -90,7 +90,7 @@ pub fn apply_merge(
     // occurred when this returns Err; caller can fix and retry.
     validate_resolution(outcome, resolution)?;
 
-    // Vault-meta merge: spec §2.1 per-field LWW / min / grow-only-set
+    // Vault-meta merge: spec §2.1 per-field LWW / max / grow-only-set
     // rules. Runs before the structural passes because none of the
     // downstream steps read from `local.meta`, but several of the
     // settings (`HistoryMaxItems`, `RecycleBinUUID`, the custom-icon
@@ -111,7 +111,7 @@ pub fn apply_merge(
     // from its comparator, so an entry whose only divergence is a
     // tombstone list would otherwise hit no bucket and never get
     // unioned.
-    union_history_tombstones_across_entries(&mut local.root, remote);
+    union_history_tombstones_across_entries(&mut local.root, remote, &local.binaries);
     // Same shape, different surface: tag remove-tombstones
     // (`keys.tag_state.v1`). The classifier excludes `<CustomData>`,
     // so this pre-pass covers the entries that route to no bucket.
@@ -133,8 +133,13 @@ pub fn apply_merge(
     // conflict resolution is the most opinionated mutation, so we land
     // it first and then auto-merge against the resolved tree. Defends
     // against any future bucket-overlap refactor at zero cost.
-    let kept_local =
-        apply_delete_edit_resolutions(local_root, local_tombstones, outcome, resolution);
+    let kept_local = apply_delete_edit_resolutions(
+        local_root,
+        local_tombstones,
+        outcome,
+        resolution,
+        &mut remap,
+    );
     apply_entry_conflict_resolutions(local_root, outcome, resolution, &mut remap);
 
     // Entry-level mutations. Order is "remove → modify → add" so a
@@ -166,12 +171,7 @@ pub fn apply_merge(
             &mut remap,
         );
         apply_merged_tags(&mut merged, outcome, *id, local_entry, remote_entry);
-        apply_attachment_tombstones(
-            &mut merged,
-            local_entry,
-            remote_entry,
-            remap.local_binaries(),
-        );
+        apply_attachment_tombstones(&mut merged, local_entry, remote_entry, &remap);
         if let Some(slot) = local_root.entry_mut(*id) {
             *slot = merged;
         }
@@ -202,12 +202,7 @@ pub fn apply_merge(
             &mut remap,
         );
         apply_merged_tags(&mut merged, outcome, *id, local_entry, remote_entry);
-        apply_attachment_tombstones(
-            &mut merged,
-            local_entry,
-            remote_entry,
-            remap.local_binaries(),
-        );
+        apply_attachment_tombstones(&mut merged, local_entry, remote_entry, &remap);
         if let Some(slot) = local_root.entry_mut(*id) {
             *slot = merged;
         }
@@ -219,10 +214,7 @@ pub fn apply_merge(
         // `new_entry` originates from `remote`; its current-state and
         // every history snapshot's `Attachment::ref_id` references
         // `remote.binaries`. Translate before install.
-        remap.rebind(&mut to_insert.attachments);
-        for hist in &mut to_insert.history {
-            remap.rebind(&mut hist.attachments);
-        }
+        remap.rebind_entry(&mut to_insert);
         let inserted = target_parent
             .and_then(|gid| local_root.group_mut(gid))
             .map(|g| {
@@ -244,6 +236,11 @@ pub fn apply_merge(
     // covered by a `KeepLocal` delete-edit choice — those are the
     // "user said keep mine, drop the remote tombstone" path.
     union_tombstones(local_tombstones, &remote.deleted_objects, &kept_local);
+
+    // Now that every entry is placed and both sides' tombstones are
+    // unioned, drop each tombstoned group with nothing live under it and
+    // keep (scrubbing the tombstone of) any that still holds content.
+    materialize_group_tombstones(local_root, local_tombstones, &remote.root);
 
     Ok(())
 }

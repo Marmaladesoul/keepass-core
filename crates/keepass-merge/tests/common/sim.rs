@@ -157,7 +157,7 @@ pub enum Op {
         new_name: String,
         changed_at: DateTime<Utc>,
     },
-    /// Lower the privacy-conservative history retention.
+    /// Change the history retention cap.
     SetHistoryMaxItems {
         value: i32,
         settings_changed: DateTime<Utc>,

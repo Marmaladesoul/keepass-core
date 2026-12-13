@@ -19,8 +19,11 @@
 //! Plus the dedup contract: an identical binary already in `local`
 //! must not be re-imported under a fresh index.
 
+use keepass_core::model::DeletedObject;
 use keepass_core::model::{Attachment, Binary, Entry, EntryId, GroupId, Timestamps, Vault};
-use keepass_merge::{ConflictSide, Resolution, apply_merge, merge};
+use keepass_merge::{
+    ConflictSide, DeleteEditChoice, Resolution, apply_merge, fold_entry_history, merge,
+};
 use std::collections::HashMap;
 use uuid::Uuid;
 
@@ -319,4 +322,117 @@ fn entry_conflict_history_remote_attachments_rebind() {
         .expect("remote history snapshot with attachment must land in merged history");
     let bytes = &merged.binaries[snap.attachments[0].ref_id as usize].data;
     assert_eq!(bytes, b"SNAPSHOT");
+}
+
+// ---------------------------------------------------------------------
+// Delete-versus-edit restore, and references that address nothing
+// ---------------------------------------------------------------------
+
+#[test]
+fn delete_edit_keep_local_restore_rebinds_remote_attachment() {
+    // Local deleted entry 1; remote edited it afterwards and attached a
+    // file. Keeping the entry restores remote's copy, whose ref indexes
+    // the *remote* pool. Unrebound, ref 0 would address local's own
+    // binary 0, which belongs to entry 2.
+    let mut local_e2 = entry(2, "other", at(2026, 1, 1));
+    local_e2.attachments = vec![Attachment::new("mine.txt", 0)];
+    let mut local = vault(
+        vec![local_e2],
+        vec![Binary::new(b"LOCAL-BYTES".to_vec(), false)],
+    );
+    let deleted_at =
+        chrono::TimeZone::with_ymd_and_hms(&chrono::Utc, 2026, 1, 10, 0, 0, 0).unwrap();
+    local
+        .deleted_objects
+        .push(DeletedObject::new(Uuid::from_u128(1), Some(deleted_at)));
+
+    let mut remote_e1 = entry(1, "edited", at(2026, 2, 1));
+    remote_e1.attachments = vec![Attachment::new("doc.txt", 0)];
+    let remote = vault(
+        vec![remote_e1],
+        vec![Binary::new(b"REMOTE-BYTES".to_vec(), false)],
+    );
+
+    let outcome = merge(&local, &remote).unwrap();
+    let id = EntryId(Uuid::from_u128(1));
+    assert_eq!(
+        outcome.delete_edit_conflicts,
+        vec![id],
+        "fixture must be a symmetric delete-versus-edit"
+    );
+    let mut resolution = Resolution::default();
+    resolution
+        .delete_edit_choices
+        .insert(id, DeleteEditChoice::KeepLocal);
+    apply_merge(&mut local, &remote, &outcome, &resolution).unwrap();
+
+    let restored = find(&local, 1);
+    assert_attachment_resolves(&restored, &local.binaries, "doc.txt", b"REMOTE-BYTES");
+    assert_attachment_resolves(
+        &find(&local, 2),
+        &local.binaries,
+        "mine.txt",
+        b"LOCAL-BYTES",
+    );
+}
+
+#[test]
+fn remote_history_ref_that_addresses_nothing_is_dropped_not_aliased() {
+    // Remote's history record names binary 0, but remote's pool is
+    // empty. Left as is, the ref would address local's binary 0: the
+    // live entry's own attachment, now also shown on a history record.
+    let ancestor = entry(1, "v1", at(2026, 1, 1));
+    let mut local_e = entry(1, "v2-local-edit", at(2026, 2, 1));
+    local_e.attachments = vec![Attachment::new("secret.txt", 0)];
+    local_e.history = vec![ancestor];
+    let local = vault(
+        vec![local_e],
+        vec![Binary::new(b"LOCAL-SECRET".to_vec(), false)],
+    );
+
+    let mut dangling = entry(1, "extra-remote-snapshot", at(2026, 1, 15));
+    dangling.attachments = vec![Attachment::new("draft.txt", 0)];
+    let mut remote_e = entry(1, "v1", at(2026, 1, 1));
+    remote_e.history = vec![dangling];
+    let remote = vault(vec![remote_e], vec![]);
+
+    let mut merged = local.clone();
+    let outcome = merge(&local, &remote).unwrap();
+    assert_eq!(
+        outcome.local_only_changes,
+        vec![EntryId(Uuid::from_u128(1))]
+    );
+    apply_merge(&mut merged, &remote, &outcome, &Resolution::default()).unwrap();
+
+    let e = find(&merged, 1);
+    let hist = e
+        .history
+        .iter()
+        .find(|h| h.title == "extra-remote-snapshot")
+        .expect("remote history snapshot lands");
+    assert!(
+        hist.attachments.is_empty(),
+        "dangling ref kept: {:?}",
+        hist.attachments
+    );
+    assert_eq!(merged.binaries.len(), 1, "local pool unchanged");
+}
+
+#[test]
+fn history_fold_drops_a_peer_ref_that_addresses_nothing() {
+    // Same hazard on the per-entry history fold a sync consumer runs.
+    let mut base = entry(1, "live", at(2026, 2, 1));
+    base.attachments = vec![Attachment::new("secret.txt", 0)];
+    let mut base_pool = vec![Binary::new(b"LOCAL-SECRET".to_vec(), false)];
+
+    let mut dangling = entry(1, "peer-snapshot", at(2026, 1, 15));
+    dangling.attachments = vec![Attachment::new("draft.txt", 0)];
+    let mut peer = entry(1, "live", at(2026, 2, 1));
+    peer.history = vec![dangling];
+
+    let changed = fold_entry_history(&mut base, &peer, &mut base_pool, &[]).unwrap();
+    assert!(changed);
+    assert_eq!(base.history.len(), 1);
+    assert!(base.history[0].attachments.is_empty(), "dangling ref kept");
+    assert_eq!(base_pool.len(), 1, "base pool unchanged");
 }
