@@ -300,10 +300,22 @@ pub fn is_kdbx_text_char(c: char) -> bool {
 /// can apply this, or [`crate::model::Vault::retain_kdbx_text`], so their
 /// copy matches what a saved file reads back as.
 pub fn retain_kdbx_text(s: &mut String) {
+    // Drop first, then normalise: the encoder leaves the dropped
+    // characters out and a reader normalises what is left, so a `\r` and
+    // `\n` either side of a dropped character read back as one line break.
+    s.retain(is_kdbx_text_char);
     if s.contains('\r') {
         *s = normalise_xml_line_endings(std::mem::take(s));
     }
-    s.retain(is_kdbx_text_char);
+}
+
+/// Whether `s` is already KDBX text: [`retain_kdbx_text`] would leave it
+/// unchanged. The encoder refuses a key (a custom field's name, a custom
+/// data item's key) that isn't, so callers can check a key with this
+/// before it enters a vault.
+#[must_use]
+pub fn is_kdbx_text(s: &str) -> bool {
+    !s.contains('\r') && s.chars().all(is_kdbx_text_char)
 }
 
 /// XML 1.0 §2.11 end-of-line normalisation. Translates the two-byte

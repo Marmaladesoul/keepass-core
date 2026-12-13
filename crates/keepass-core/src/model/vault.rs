@@ -41,9 +41,10 @@ impl Vault {
     /// Protected values (an entry's password and its protected custom
     /// fields) are left alone: they are stored as base64, so any character
     /// survives. Captured unknown XML is left alone too, as opaque bytes.
-    /// So are custom-field keys: cleaning one could make it collide with
-    /// another key, or with `Title` or `Password`, so the encoder refuses a
-    /// key that isn't already KDBX text instead of cleaning it.
+    /// So are keys (custom-field names and custom data keys): cleaning one
+    /// could make it collide with another key, or with `Title` or
+    /// `Password`, so the codec refuses a key that isn't already KDBX text
+    /// (see [`crate::model::is_kdbx_text`]) instead of cleaning it.
     ///
     /// For callers that compare a vault they built themselves against one
     /// decoded from a file, such as a client merging its own database's
@@ -370,7 +371,6 @@ fn retain_entry_text(entry: &mut Entry) {
 
 fn retain_custom_data_text(items: &mut [CustomDataItem]) {
     for item in items {
-        retain_kdbx_text(&mut item.key);
         retain_kdbx_text(&mut item.value);
     }
 }

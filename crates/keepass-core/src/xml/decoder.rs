@@ -39,8 +39,8 @@ use crate::crypto::InnerStreamCipher;
 use crate::model::{
     Attachment, AutoType, AutoTypeAssociation, Binary, CustomDataItem, CustomField, CustomIcon,
     DeletedObject, Entry, EntryId, Group, GroupId, KDBX_TIMESTAMP_MIN_UNIX_SECS, MemoryProtection,
-    Meta, Timestamps, UnknownElement, Vault, clamp_to_kdbx_range, kdbx_timestamp_from_unix_secs,
-    retain_kdbx_text, types::parse_tags,
+    Meta, Timestamps, UnknownElement, Vault, clamp_to_kdbx_range, is_kdbx_text_char,
+    kdbx_timestamp_from_unix_secs, retain_kdbx_text, types::parse_tags,
 };
 
 /// Seconds between `0001-01-01T00:00:00Z` (KeePass's epoch) and
@@ -517,7 +517,7 @@ fn read_entry<R: std::io::BufRead>(
                             // <History> may hold no snapshots: see
                             // `nested_history_error`.
                             if kind == EntryKind::HistorySnapshot {
-                                skip_entryless_history(reader, buf)?;
+                                skip_empty_history(reader, buf)?;
                                 continue;
                             }
                             entry.history = read_history_entries(reader, buf, cipher)?;
@@ -578,7 +578,7 @@ enum EntryKind {
     HistorySnapshot,
 }
 
-/// The error for a history snapshot inside a history snapshot.
+/// The error for a non-empty `<History>` inside a history snapshot.
 ///
 /// No KeePass writer nests history: a snapshot is a past version of
 /// one entry, not an entry with versions of its own. Accepting the
@@ -592,26 +592,17 @@ fn nested_history_error() -> XmlError {
 }
 
 /// Consume a `<History>` met inside a history snapshot, refusing it if it
-/// holds an `<Entry>` (see [`nested_history_error`]). Reads no entry, so
-/// it never recurses.
-fn skip_entryless_history<R: std::io::BufRead>(
+/// holds any element (see [`nested_history_error`]). Reads no entry, so it
+/// never recurses.
+fn skip_empty_history<R: std::io::BufRead>(
     reader: &mut Reader<R>,
     buf: &mut Vec<u8>,
 ) -> Result<(), XmlError> {
-    let mut depth: i32 = 0;
     loop {
         match reader.read_event_into(buf) {
             Err(e) => return Err(XmlError::Malformed(e.to_string())),
-            Ok(Event::Start(e) | Event::Empty(e)) if tag_name(&e)? == "Entry" => {
-                return Err(nested_history_error());
-            }
-            Ok(Event::Start(_)) => depth += 1,
-            Ok(Event::End(_)) => {
-                if depth == 0 {
-                    return Ok(());
-                }
-                depth -= 1;
-            }
+            Ok(Event::Start(_) | Event::Empty(_)) => return Err(nested_history_error()),
+            Ok(Event::End(_)) => return Ok(()),
             Ok(Event::Eof) => {
                 return Err(XmlError::Malformed("EOF inside <History>".to_owned()));
             }
@@ -626,7 +617,7 @@ fn skip_entryless_history<R: std::io::BufRead>(
 /// for every protected value inside the snapshot. Returns the snapshots
 /// in source order (typically oldest → newest).
 ///
-/// A snapshot whose own `<History>` holds an `<Entry>` is refused with
+/// A snapshot whose own `<History>` isn't empty is refused with
 /// [`XmlError::Malformed`]; see [`nested_history_error`].
 fn read_history_entries<R: std::io::BufRead>(
     reader: &mut Reader<R>,
@@ -686,7 +677,7 @@ fn read_string_kv<R: std::io::BufRead>(
                 if depth == 0 {
                     match name.as_str() {
                         "Key" => {
-                            key = read_text(reader, buf)?;
+                            key = read_key(reader, buf)?;
                             continue;
                         }
                         "Value" => {
@@ -900,6 +891,37 @@ fn read_text<R: std::io::BufRead>(
     reader: &mut Reader<R>,
     buf: &mut Vec<u8>,
 ) -> Result<String, XmlError> {
+    let mut text = read_raw_text(reader, buf)?;
+    retain_kdbx_text(&mut text);
+    Ok(text)
+}
+
+/// Read a key (a `<String>` or custom data `<Key>`) as [`read_text`] does,
+/// but refuse one holding a character a KDBX file can't, rather than drop
+/// it: dropping could turn `Password&#x1;` into `Password` and let its
+/// value replace the entry's password, or merge two keys into one. Line
+/// breaks are still normalised. The encoder refuses such a key too.
+fn read_key<R: std::io::BufRead>(
+    reader: &mut Reader<R>,
+    buf: &mut Vec<u8>,
+) -> Result<String, XmlError> {
+    let mut key = read_raw_text(reader, buf)?;
+    if !key.chars().all(is_kdbx_text_char) {
+        return Err(XmlError::InvalidValue {
+            element: "Key",
+            detail: "key holds characters XML 1.0 doesn't allow".to_owned(),
+        });
+    }
+    retain_kdbx_text(&mut key);
+    Ok(key)
+}
+
+/// Collect an element's text, entity and character references resolved,
+/// leaving the reader past its close tag. No normalisation.
+fn read_raw_text<R: std::io::BufRead>(
+    reader: &mut Reader<R>,
+    buf: &mut Vec<u8>,
+) -> Result<String, XmlError> {
     let mut collected = String::new();
     let mut depth: i32 = 0;
     loop {
@@ -908,7 +930,6 @@ fn read_text<R: std::io::BufRead>(
             Ok(Event::Start(_)) => depth += 1,
             Ok(Event::End(_)) => {
                 if depth == 0 {
-                    retain_kdbx_text(&mut collected);
                     return Ok(collected);
                 }
                 depth -= 1;
@@ -1661,7 +1682,11 @@ fn read_custom_data_item<R: std::io::BufRead>(
             Ok(Event::Start(e)) => {
                 let name = tag_name(&e)?;
                 if depth == 0 {
-                    let text = read_text(reader, buf)?;
+                    let text = if name == "Key" {
+                        read_key(reader, buf)?
+                    } else {
+                        read_text(reader, buf)?
+                    };
                     match name.as_str() {
                         "Key" => key = Some(text),
                         "Value" => value = Some(text),
@@ -2360,6 +2385,40 @@ mod tests {
             matches!(err, XmlError::Malformed(ref s) if s.contains("<History> inside a history snapshot")),
             "expected nested-history error, got: {err:?}"
         );
+    }
+
+    /// Any element in a snapshot's `<History>` is refused, not dropped.
+    #[test]
+    fn non_empty_history_inside_a_snapshot_is_refused() {
+        let xml = doc_with_entry(
+            "<History><Entry><UUID>AAAAAAAAAAAAAAAAAAAAAQ==</UUID>\
+             <History><Ext>data</Ext></History></Entry></History>",
+        );
+        let err = decode_vault(xml.as_bytes()).unwrap_err();
+        assert!(
+            matches!(err, XmlError::Malformed(ref s) if s.contains("<History> inside a history snapshot")),
+            "expected nested-history error, got: {err:?}"
+        );
+    }
+
+    /// A key holding a character XML 1.0 doesn't allow is refused, not
+    /// cleaned: cleaning `Password&#x1;` would let its value replace the
+    /// entry's password.
+    #[test]
+    fn a_key_that_isnt_kdbx_text_is_refused() {
+        let field = doc_with_entry(
+            "<String><Key>Password</Key><Value>real</Value></String>\
+             <String><Key>Password&#x1;</Key><Value>other</Value></String>",
+        );
+        let custom_data = doc_with_entry(
+            "<CustomData><Item><Key>k&#x1;</Key><Value>v</Value></Item></CustomData>",
+        );
+        for xml in [field, custom_data] {
+            match decode_vault(xml.as_bytes()) {
+                Err(XmlError::InvalidValue { element, .. }) => assert_eq!(element, "Key"),
+                other => panic!("expected InvalidValue, got {other:?}"),
+            }
+        }
     }
 
     /// Without the refusal, every `<Entry><History>` level recursed once
