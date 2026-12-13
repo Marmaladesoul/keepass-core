@@ -42,7 +42,7 @@ use crate::crypto::InnerStreamCipher;
 use crate::model::{
     AutoType, Binary, CustomDataItem, Entry, Group, KDBX_TIMESTAMP_MAX_UNIX_SECS,
     KDBX_TIMESTAMP_MIN_UNIX_SECS, MemoryProtection, Meta, UnknownElement, Vault, is_in_kdbx_range,
-    is_kdbx_text_char, kdbx_timestamp_from_unix_secs,
+    is_kdbx_text_char, kdbx_timestamp_from_unix_secs, retain_kdbx_text,
 };
 
 /// Encode a [`Vault`] into a byte-for-byte legal KeePass inner XML
@@ -85,7 +85,8 @@ pub fn encode_vault(vault: &Vault) -> Result<Vec<u8>, XmlError> {
 /// Returns [`XmlError::Unencodable`] if any timestamp in the vault lies
 /// outside the range a KDBX file can hold (see
 /// [`crate::model::clamp_to_kdbx_range`]), if a history snapshot carries
-/// history of its own, or (KDBX3 only) if [`Vault::binaries`] holds more
+/// history of its own, if a custom field's key holds characters a KDBX file
+/// can't, or (KDBX3 only) if [`Vault::binaries`] holds more
 /// entries than a KDBX3 pool may; and [`XmlError::Malformed`]
 /// if `quick_xml` refuses to write a byte (vanishingly unlikely against
 /// an in-memory `Vec`).
@@ -652,6 +653,7 @@ fn write_string_kv_plain<W: std::io::Write>(
     key: &str,
     value: &str,
 ) -> Result<(), XmlError> {
+    check_string_key(key)?;
     open(w, "String")?;
     write_text_element(w, "Key", key)?;
     write_text_element(w, "Value", value)?;
@@ -668,6 +670,7 @@ fn write_string_kv_protected<W: std::io::Write>(
     value: &str,
     cipher: &mut InnerStreamCipher,
 ) -> Result<(), XmlError> {
+    check_string_key(key)?;
     open(w, "String")?;
     write_text_element(w, "Key", key)?;
 
@@ -715,21 +718,35 @@ fn write_text_element<W: std::io::Write>(
     close(w, tag)
 }
 
-/// Element text for `text`, in a form every XML 1.0 reader accepts and
-/// this crate's decoder reads back as written, carriage returns included.
-///
-/// - Characters XML 1.0 can't hold at all (most C0 controls, U+FFFE,
-///   U+FFFF) are left out; see [`is_kdbx_text_char`]. The decoder drops
-///   them as it reads, so this matters only for a value set in memory.
-/// - A carriage return is written as `&#xD;`. Written raw, a reader's
-///   end-of-line normalisation would turn it into a line feed.
+/// Element text for `text`, without the characters XML 1.0 can't hold
+/// at all (most C0 controls, U+FFFE, U+FFFF; see [`is_kdbx_text_char`]).
+/// No escape exists for them, and a strict reader refuses the whole
+/// document if one appears; KeePass and KeePassXC leave them out on save
+/// too. The decoder drops them as it reads, so this matters only for a
+/// value set in memory.
 fn xml_text(text: &str) -> BytesText<'_> {
-    if text.chars().all(|c| is_kdbx_text_char(c) && c != '\r') {
+    if text.chars().all(is_kdbx_text_char) {
         return BytesText::new(text);
     }
     let legal: String = text.chars().filter(|&c| is_kdbx_text_char(c)).collect();
-    let escaped = quick_xml::escape::escape(&legal).replace('\r', "&#xD;");
-    BytesText::from_escaped(escaped)
+    BytesText::from_escaped(quick_xml::escape::escape(&legal).into_owned())
+}
+
+/// Refuse a `<String>` key that isn't already KDBX text: one a reader
+/// would get back changed (see [`retain_kdbx_text`]). Cleaning it instead
+/// could turn `"Password\u{1}"` into `Password`, whose value a reader
+/// takes as the entry's password, or into another field's key.
+fn check_string_key(key: &str) -> Result<(), XmlError> {
+    let mut read_back = key.to_owned();
+    retain_kdbx_text(&mut read_back);
+    if read_back == key {
+        Ok(())
+    } else {
+        Err(XmlError::Unencodable {
+            element: "Key",
+            detail: format!("custom field key {key:?} holds characters a KDBX file can't"),
+        })
+    }
 }
 
 fn write_optional_text_element<W: std::io::Write>(
@@ -888,17 +905,16 @@ mod tests {
     }
 
     /// Characters XML 1.0 can't hold are left out, since a strict reader
-    /// refuses the whole document over one; a carriage return is written
-    /// as `&#xD;` so it isn't read back as a line feed.
+    /// refuses the whole document over one.
     #[test]
-    fn text_is_written_as_legal_xml_and_keeps_carriage_returns() {
+    fn text_is_written_as_legal_xml() {
         let mut vault = vault_with_one_entry();
         let entry = &mut vault.root.entries[0];
         entry.title = "tab\there\u{0B}\u{01}\u{FFFE}\u{FFFF} ok \u{1F600}".to_owned();
         entry.notes = "windows\r\nline\rend & <tag>".to_owned();
         entry.username = "\u{0}".to_owned();
         let bytes = encode_vault(&vault).expect("encode");
-        for illegal in ["\u{0B}", "\u{01}", "\u{0}", "\u{FFFE}", "\u{FFFF}", "\r"] {
+        for illegal in ["\u{0B}", "\u{01}", "\u{0}", "\u{FFFE}", "\u{FFFF}"] {
             assert!(
                 !std::str::from_utf8(&bytes).unwrap().contains(illegal),
                 "{illegal:?} written raw"
@@ -906,7 +922,7 @@ mod tests {
         }
         let entry = &decode_vault(&bytes).expect("decode").root.entries[0];
         assert_eq!(entry.title, "tab\there ok \u{1F600}");
-        assert_eq!(entry.notes, "windows\r\nline\rend & <tag>");
+        assert_eq!(entry.notes, "windows\nline\nend & <tag>");
         assert_eq!(entry.username, "");
     }
 
@@ -940,11 +956,11 @@ mod tests {
         entry.password = x("pw");
         entry.url = x("https://x");
         entry.notes = x("n\r\n");
-        entry.tags = vec![x("tag")];
+        entry.tags = vec![x("tag"), BAD.to_owned(), " spaced ".to_owned()];
         entry.override_url = x("cmd");
         entry.custom_fields = vec![
-            CustomField::new(x("plain"), x("v"), false),
-            CustomField::new(x("secret"), x("s"), true),
+            CustomField::new("plain".to_owned(), x("v"), false),
+            CustomField::new("secret".to_owned(), x("s"), true),
         ];
         entry
             .custom_data
@@ -971,7 +987,23 @@ mod tests {
         assert_eq!(entry.history[0].title, "old");
         assert_eq!(entry.password, x("pw"));
         assert_eq!(entry.custom_fields[1].value, x("s"));
-        assert_eq!(entry.custom_fields[1].key, "secret");
+        assert_eq!(entry.tags, ["tag", "spaced"]);
+    }
+
+    /// Cleaning a key could make it another key: `"Password\u{1}"` read
+    /// back as `Password` would replace the entry's password.
+    #[test]
+    fn a_custom_field_key_that_isnt_kdbx_text_is_refused() {
+        use crate::model::CustomField;
+        for key in ["Password\u{1}", "a\rb"] {
+            let mut vault = vault_with_one_entry();
+            vault.root.entries[0].custom_fields =
+                vec![CustomField::new(key.to_owned(), "v".to_owned(), false)];
+            match encode_vault(&vault) {
+                Err(XmlError::Unencodable { element, .. }) => assert_eq!(element, "Key"),
+                other => panic!("{key:?}: expected Unencodable, got {other:?}"),
+            }
+        }
     }
 
     #[test]

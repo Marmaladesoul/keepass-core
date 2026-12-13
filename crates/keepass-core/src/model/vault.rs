@@ -5,6 +5,7 @@
 use chrono::{DateTime, Utc};
 use uuid::Uuid;
 
+use super::types::parse_tags;
 use super::{CustomDataItem, Entry, Group, GroupId, Meta, UnknownElement, retain_kdbx_text};
 
 /// The root vault type (format-agnostic).
@@ -40,6 +41,9 @@ impl Vault {
     /// Protected values (an entry's password and its protected custom
     /// fields) are left alone: they are stored as base64, so any character
     /// survives. Captured unknown XML is left alone too, as opaque bytes.
+    /// So are custom-field keys: cleaning one could make it collide with
+    /// another key, or with `Title` or `Password`, so the encoder refuses a
+    /// key that isn't already KDBX text instead of cleaning it.
     ///
     /// For callers that compare a vault they built themselves against one
     /// decoded from a file, such as a client merging its own database's
@@ -340,13 +344,16 @@ fn retain_entry_text(entry: &mut Entry) {
         retain_kdbx_text(s);
     }
     for field in &mut entry.custom_fields {
-        retain_kdbx_text(&mut field.key);
         if !field.protected {
             retain_kdbx_text(&mut field.value);
         }
     }
-    for tag in &mut entry.tags {
-        retain_kdbx_text(tag);
+    // Tags are written joined with `;` and read back split, trimmed, and
+    // with empty ones dropped.
+    if !entry.tags.is_empty() {
+        let mut joined = entry.tags.join(";");
+        retain_kdbx_text(&mut joined);
+        entry.tags = parse_tags(&joined);
     }
     for attachment in &mut entry.attachments {
         retain_kdbx_text(&mut attachment.name);

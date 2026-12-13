@@ -40,7 +40,7 @@ use crate::model::{
     Attachment, AutoType, AutoTypeAssociation, Binary, CustomDataItem, CustomField, CustomIcon,
     DeletedObject, Entry, EntryId, Group, GroupId, KDBX_TIMESTAMP_MIN_UNIX_SECS, MemoryProtection,
     Meta, Timestamps, UnknownElement, Vault, clamp_to_kdbx_range, kdbx_timestamp_from_unix_secs,
-    retain_kdbx_text,
+    retain_kdbx_text, types::parse_tags,
 };
 
 /// Seconds between `0001-01-01T00:00:00Z` (KeePass's epoch) and
@@ -514,9 +514,11 @@ fn read_entry<R: std::io::BufRead>(
                             // continuous keystream, so we recurse into
                             // them to keep the inner-stream cipher in sync
                             // for every following entry. A snapshot's own
-                            // <History> is refused: see `EntryKind`.
+                            // <History> may hold no snapshots: see
+                            // `nested_history_error`.
                             if kind == EntryKind::HistorySnapshot {
-                                return Err(nested_history_error());
+                                skip_entryless_history(reader, buf)?;
+                                continue;
                             }
                             entry.history = read_history_entries(reader, buf, cipher)?;
                             continue;
@@ -576,16 +578,47 @@ enum EntryKind {
     HistorySnapshot,
 }
 
-/// The error for a `<History>` inside a history snapshot.
+/// The error for a history snapshot inside a history snapshot.
 ///
 /// No KeePass writer nests history: a snapshot is a past version of
 /// one entry, not an entry with versions of its own. Accepting the
 /// nesting would also let `<Entry><History><Entry><History>…` recurse
 /// once per level with no bound, and a few kilobytes of it would
 /// overflow the stack, which aborts the process rather than failing
-/// the decode.
+/// the decode. An empty `<History>` inside a snapshot holds nothing and
+/// recurses nowhere, so it is absorbed.
 fn nested_history_error() -> XmlError {
     XmlError::Malformed("<History> inside a history snapshot".to_owned())
+}
+
+/// Consume a `<History>` met inside a history snapshot, refusing it if it
+/// holds an `<Entry>` (see [`nested_history_error`]). Reads no entry, so
+/// it never recurses.
+fn skip_entryless_history<R: std::io::BufRead>(
+    reader: &mut Reader<R>,
+    buf: &mut Vec<u8>,
+) -> Result<(), XmlError> {
+    let mut depth: i32 = 0;
+    loop {
+        match reader.read_event_into(buf) {
+            Err(e) => return Err(XmlError::Malformed(e.to_string())),
+            Ok(Event::Start(e) | Event::Empty(e)) if tag_name(&e)? == "Entry" => {
+                return Err(nested_history_error());
+            }
+            Ok(Event::Start(_)) => depth += 1,
+            Ok(Event::End(_)) => {
+                if depth == 0 {
+                    return Ok(());
+                }
+                depth -= 1;
+            }
+            Ok(Event::Eof) => {
+                return Err(XmlError::Malformed("EOF inside <History>".to_owned()));
+            }
+            _ => {}
+        }
+        buf.clear();
+    }
 }
 
 /// Consume a `<History>` block, reading each child `<Entry>` through
@@ -593,7 +626,7 @@ fn nested_history_error() -> XmlError {
 /// for every protected value inside the snapshot. Returns the snapshots
 /// in source order (typically oldest → newest).
 ///
-/// A snapshot that carries its own `<History>` is refused with
+/// A snapshot whose own `<History>` holds an `<Entry>` is refused with
 /// [`XmlError::Malformed`]; see [`nested_history_error`].
 fn read_history_entries<R: std::io::BufRead>(
     reader: &mut Reader<R>,
@@ -846,7 +879,7 @@ fn assign_well_known_field(entry: &mut Entry, key: &str, value: String, protecte
 /// Assumes the opening tag has just been consumed. Leaves the reader
 /// positioned past the matching close tag.
 ///
-/// Performs XML 1.0 §2.11 end-of-line normalisation on the literal
+/// Performs XML 1.0 §2.11 end-of-line normalisation on the collected
 /// text: `\r\n` and any standalone `\r` (not followed by `\n`) collapse
 /// to a single `\n`. `quick-xml` reports text bytes verbatim; the spec
 /// requires the processor to behave as if it normalised line breaks
@@ -854,17 +887,15 @@ fn assign_well_known_field(entry: &mut Entry, key: &str, value: String, protecte
 /// containing literal CR characters (Windows / classic-Mac line
 /// endings, paste from Word, etc.) round-trip as different bytes
 /// through this decoder than through spec-compliant readers like
-/// libxml2-backed parsers.
-///
-/// Because normalisation happens before parsing, a character reference
-/// is not normalised: `&#xD;` is a carriage return, as it is to those
-/// readers, and it is how the encoder writes one.
+/// libxml2-backed parsers. Character references are normalised too, so
+/// every line break in the model is `\n` however the file wrote it.
 ///
 /// Characters a KDBX file can't hold (see
 /// [`crate::model::is_kdbx_text_char`]) are dropped, whether written raw or
-/// as a character reference such as `&#xB;`, so the model holds what a
-/// save and reopen would. A protected value's text is base64, so this
-/// never touches its plaintext.
+/// as a character reference such as `&#xB;`. Both steps are
+/// [`retain_kdbx_text`], so the model holds what a save and reopen would.
+/// A protected value's text is base64, so this never touches its
+/// plaintext.
 fn read_text<R: std::io::BufRead>(
     reader: &mut Reader<R>,
     buf: &mut Vec<u8>,
@@ -885,17 +916,15 @@ fn read_text<R: std::io::BufRead>(
             Ok(Event::Text(t)) => {
                 // quick-xml ≥ 0.38: text events are verbatim — entity refs
                 // arrive separately as `Event::GeneralRef`. Decode here.
-                // Two literal chunks are always separated by markup, so a
-                // `\r\n` pair never straddles a chunk boundary.
                 let decoded = t.decode().map_err(|e| XmlError::Malformed(e.to_string()))?;
-                collected.push_str(&normalise_xml_line_endings(decoded.into_owned()));
+                collected.push_str(&decoded);
             }
             Ok(Event::GeneralRef(r)) => {
                 collected.push_str(&super::resolve_general_ref(r.as_ref())?);
             }
             Ok(Event::CData(c)) => {
                 let s = std::str::from_utf8(&c).map_err(|e| XmlError::Malformed(e.to_string()))?;
-                collected.push_str(&normalise_xml_line_endings(s.to_owned()));
+                collected.push_str(s);
             }
             Ok(Event::Eof) => {
                 return Err(XmlError::Malformed("EOF inside element text".to_owned()));
@@ -904,34 +933,6 @@ fn read_text<R: std::io::BufRead>(
         }
         buf.clear();
     }
-}
-
-/// XML 1.0 §2.11 end-of-line normalisation. Translates the two-byte
-/// sequence `\r\n` and any standalone `\r` (not followed by `\n`) to
-/// a single `\n`. All other characters pass through unchanged.
-fn normalise_xml_line_endings(s: String) -> String {
-    if !s.contains('\r') {
-        return s;
-    }
-    let mut out = String::with_capacity(s.len());
-    let mut prev_was_cr = false;
-    for c in s.chars() {
-        match c {
-            '\r' => {
-                out.push('\n');
-                prev_was_cr = true;
-            }
-            '\n' if prev_was_cr => {
-                // Collapse `\r\n` — `\n` already pushed when we saw `\r`.
-                prev_was_cr = false;
-            }
-            _ => {
-                out.push(c);
-                prev_was_cr = false;
-            }
-        }
-    }
-    out
 }
 
 fn tag_name(e: &BytesStart<'_>) -> Result<String, XmlError> {
@@ -2177,21 +2178,6 @@ fn parse_bool(text: &str, element: &'static str) -> Result<bool, XmlError> {
     }
 }
 
-/// Split a raw `<Tags>` string into individual tag values.
-///
-/// KeePass writers are inconsistent: the reference KeePass 2.x source
-/// uses `;` as the canonical separator, but some clients (KeePassXC
-/// among them) emit `,`. We accept either interchangeably. Empty and
-/// whitespace-only segments are dropped; surrounding whitespace on each
-/// tag is trimmed.
-fn parse_tags(raw: &str) -> Vec<String> {
-    raw.split([';', ','])
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(ToOwned::to_owned)
-        .collect()
-}
-
 /// Parse a `<PreviousParentGroup>` payload into an `Option<GroupId>`.
 /// Empty string or nil UUID both map to `None`, matching the KeePass
 /// convention that "no previous parent" is written as either.
@@ -2248,6 +2234,7 @@ fn parse_uuid(text: &str) -> Result<Uuid, XmlError> {
 mod tests {
     use super::*;
     use crate::model::KDBX_TIMESTAMP_MAX_UNIX_SECS;
+    use crate::model::types::normalise_xml_line_endings;
     use chrono::TimeZone as _;
 
     /// A failing `check_meta` stops the decode before a protected value
@@ -2365,7 +2352,8 @@ mod tests {
     fn history_inside_a_history_snapshot_is_refused() {
         let xml = doc_with_entry(
             "<History><Entry><UUID>AAAAAAAAAAAAAAAAAAAAAQ==</UUID>\
-             <History></History></Entry></History>",
+             <History><Entry><UUID>AAAAAAAAAAAAAAAAAAAAAQ==</UUID></Entry></History>\
+             </Entry></History>",
         );
         let err = decode_vault(xml.as_bytes()).unwrap_err();
         assert!(
@@ -2394,17 +2382,25 @@ mod tests {
         );
     }
 
-    /// A snapshot's self-closing `<History/>` holds nothing and recurses
-    /// nowhere, so it is absorbed rather than refused.
+    /// An empty `<History>` inside a snapshot, in either form, holds
+    /// nothing and recurses nowhere, so it is absorbed rather than refused.
     #[test]
-    fn self_closing_history_inside_a_snapshot_is_absorbed() {
-        let xml = doc_with_entry(
-            "<History><Entry><UUID>AAAAAAAAAAAAAAAAAAAAAQ==</UUID><History/></Entry></History>",
-        );
-        let vault = decode_vault(xml.as_bytes()).expect("decode");
-        let snap = &vault.root.entries[0].history[0];
-        assert_eq!(snap.history.len(), 0);
-        assert!(snap.unknown_xml.is_empty(), "{:?}", snap.unknown_xml);
+    fn empty_history_inside_a_snapshot_is_absorbed() {
+        for nested in ["<History/>", "<History></History>", "<History>\n</History>"] {
+            let xml = doc_with_entry(&format!(
+                "<History><Entry><UUID>AAAAAAAAAAAAAAAAAAAAAQ==</UUID>{nested}</Entry>\
+                 <Entry><UUID>AAAAAAAAAAAAAAAAAAAAAQ==</UUID></Entry></History>"
+            ));
+            let vault = decode_vault(xml.as_bytes()).expect(nested);
+            let history = &vault.root.entries[0].history;
+            assert_eq!(history.len(), 2, "{nested}");
+            assert_eq!(history[0].history.len(), 0);
+            assert!(
+                history[0].unknown_xml.is_empty(),
+                "{:?}",
+                history[0].unknown_xml
+            );
+        }
     }
 
     /// Wrap a KDBX3 `<Meta><Binaries>` body in a minimal document.
@@ -2557,17 +2553,6 @@ mod tests {
         let entry = &decode_vault(xml.as_bytes()).expect("decode").root.entries[0];
         assert_eq!(entry.title, "ABC");
         assert_eq!(entry.password, "p\u{0B}w");
-    }
-
-    /// The encoder writes a carriage return as `&#xD;`. End-of-line
-    /// normalisation applies only to literal line breaks, so the
-    /// reference must decode to a carriage return, not a line feed.
-    #[test]
-    fn carriage_return_reference_is_not_normalised() {
-        let xml =
-            doc_with_entry("<String><Key>Notes</Key><Value>a&#xD;\nb\r\nc&#13;</Value></String>");
-        let vault = decode_vault(xml.as_bytes()).expect("decode");
-        assert_eq!(vault.root.entries[0].notes, "a\r\nb\nc\r");
     }
 
     #[test]
@@ -5321,12 +5306,11 @@ mod tests {
         assert_eq!(entry.notes, "line1\nline2\nline3");
     }
 
-    /// Character references (`&#xD;`, `&#xA;`) are not line-end
-    /// normalised: §2.11 applies to literal line breaks before parsing,
-    /// and a reference is how a document carries a carriage return that
-    /// must survive. libxml2-backed readers keep them the same way.
+    /// Character references (`&#xD;`, `&#xA;`, `&#xD;&#xA;`) are
+    /// normalised like literal line breaks, so the model's notes hold a
+    /// single `\n` however the source wrote the line break.
     #[test]
-    fn notes_with_character_references_keep_carriage_returns() {
+    fn notes_with_character_references_normalises() {
         let xml = "<KeePassFile>\
             <Meta><Generator>G</Generator></Meta>\
             <Root><Group>\
@@ -5340,7 +5324,7 @@ mod tests {
         </KeePassFile>";
         let vault = decode_vault(xml.as_bytes()).expect("decode");
         let entry = vault.iter_entries().next().expect("one entry");
-        assert_eq!(entry.notes, "a\r\nb\rc");
+        assert_eq!(entry.notes, "a\nb\nc");
     }
 
     /// Round-trip stability: the model post-decode holds clean `\n`,
