@@ -847,13 +847,25 @@ fn decrypt_protected_value(raw: &str, cipher: &mut InnerStreamCipher) -> Result<
     })
 }
 
+/// Store one decoded `<String>` on `entry`.
+///
+/// `Title`, `UserName`, `URL` and `Notes` are cleaned with
+/// [`retain_kdbx_text`] even when the file stored them protected (a
+/// writer with KeePass's `ProtectNotes` and similar on): the encoder
+/// always writes them plain, so this is what a save and reopen reads
+/// back, and the model matches it either way. The password and protected
+/// custom fields are written protected and keep every character.
 fn assign_well_known_field(entry: &mut Entry, key: &str, value: String, protected: bool) {
+    let plain_written = |mut value: String| {
+        retain_kdbx_text(&mut value);
+        value
+    };
     match key {
-        "Title" => entry.title = value,
-        "UserName" => entry.username = value,
+        "Title" => entry.title = plain_written(value),
+        "UserName" => entry.username = plain_written(value),
         "Password" => entry.password = value,
-        "URL" => entry.url = value,
-        "Notes" => entry.notes = value,
+        "URL" => entry.url = plain_written(value),
+        "Notes" => entry.notes = plain_written(value),
         _ => entry.custom_fields.push(CustomField {
             key: key.to_owned(),
             value,
@@ -2916,6 +2928,45 @@ mod tests {
         let vault = decode_vault_with_cipher(xml.as_bytes(), &mut cipher).unwrap();
         let entry = vault.iter_entries().next().unwrap();
         assert_eq!(entry.password, "correct horse battery staple");
+    }
+
+    /// A standard field stored protected is read as a save and reopen
+    /// would give it (the encoder writes it plain); the password keeps
+    /// every character.
+    #[test]
+    fn protected_standard_fields_read_back_as_written_plain() {
+        let key = b"inner-stream-key-arbitrary-len".to_vec();
+        let raw = "l1\r\n\u{B}l2";
+        let mut stream = [0u8; 64];
+        InnerStreamCipher::new(InnerStreamAlgorithm::ChaCha20, &key)
+            .unwrap()
+            .process(&mut stream);
+        let (notes_ks, rest) = stream.split_at_mut(raw.len());
+        let notes_b64 = encrypt(raw.as_bytes(), notes_ks);
+        let password_b64 = encrypt(raw.as_bytes(), &mut rest[..raw.len()]);
+
+        let xml = format!(
+            r#"<KeePassFile>
+  <Meta><Generator>T</Generator></Meta>
+  <Root>
+    <Group>
+      <UUID>AAAAAAAAAAAAAAAAAAAAAA==</UUID>
+      <Name>R</Name>
+      <Entry>
+        <UUID>AAAAAAAAAAAAAAAAAAAAAQ==</UUID>
+        <String><Key>Notes</Key><Value Protected="True">{notes_b64}</Value></String>
+        <String><Key>Password</Key><Value Protected="True">{password_b64}</Value></String>
+      </Entry>
+    </Group>
+  </Root>
+</KeePassFile>"#
+        );
+
+        let mut cipher = InnerStreamCipher::new(InnerStreamAlgorithm::ChaCha20, &key).unwrap();
+        let vault = decode_vault_with_cipher(xml.as_bytes(), &mut cipher).unwrap();
+        let entry = vault.iter_entries().next().unwrap();
+        assert_eq!(entry.notes, "l1\nl2");
+        assert_eq!(entry.password, raw);
     }
 
     #[test]
