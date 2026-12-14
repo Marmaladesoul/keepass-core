@@ -737,7 +737,9 @@ fn xml_text(text: &str) -> BytesText<'_> {
 /// already KDBX text (see [`is_kdbx_text`]): one a reader would get back
 /// changed. Cleaning it instead could turn `"Password\u{1}"` into
 /// `Password`, whose value a reader takes as the entry's password, or into
-/// another key. The decoder refuses such a key too.
+/// another key. The decoder never yields such a key: it replaces each
+/// character a file can't hold with U+FFFD as it reads (see
+/// [`crate::xml::decode_vault_with_cipher`]).
 fn check_key(key: &str) -> Result<(), XmlError> {
     if is_kdbx_text(key) {
         Ok(())

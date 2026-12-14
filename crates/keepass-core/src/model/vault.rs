@@ -43,8 +43,10 @@ impl Vault {
     /// survives. Captured unknown XML is left alone too, as opaque bytes.
     /// So are keys (custom-field names and custom data keys): cleaning one
     /// could make it collide with another key, or with `Title` or
-    /// `Password`, so the codec refuses a key that isn't already KDBX text
-    /// (see [`crate::model::is_kdbx_text`]) instead of cleaning it.
+    /// `Password`, so the encoder refuses a key that isn't already KDBX
+    /// text (see [`crate::model::is_kdbx_text`]) instead of cleaning it,
+    /// and the decoder replaces such characters in a key with U+FFFD (see
+    /// [`crate::xml::decode_vault_with_cipher`]).
     ///
     /// For callers that compare a vault they built themselves against one
     /// decoded from a file, such as a client merging its own database's
