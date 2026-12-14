@@ -27,6 +27,8 @@
 //! event stream with a small manual state machine. No DOM allocation,
 //! constant-ish memory regardless of vault size.
 
+use std::collections::HashSet;
+
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64;
 use chrono::{DateTime, Utc};
@@ -40,7 +42,8 @@ use crate::model::{
     Attachment, AutoType, AutoTypeAssociation, Binary, CustomDataItem, CustomField, CustomIcon,
     DeletedObject, Entry, EntryId, Group, GroupId, KDBX_TIMESTAMP_MIN_UNIX_SECS, MemoryProtection,
     Meta, Timestamps, UnknownElement, Vault, clamp_to_kdbx_range, is_kdbx_text_char,
-    kdbx_timestamp_from_unix_secs, retain_kdbx_text, types::parse_tags,
+    kdbx_timestamp_from_unix_secs, retain_kdbx_text,
+    types::{UniqueNames, parse_tags},
 };
 
 /// Seconds between `0001-01-01T00:00:00Z` (KeePass's epoch) and
@@ -96,6 +99,38 @@ pub fn decode_vault(xml: &[u8]) -> Result<Vault, XmlError> {
 /// either wire form can express, is read as the nearest end of that
 /// range. The encoder accepts nothing outside it, so this is what lets a
 /// decoded vault always save to a file that decodes again.
+///
+/// Text a KDBX file can't hold (most C0 controls, U+FFFE and U+FFFF; see
+/// [`is_kdbx_text_char`]), whether written raw or as a character
+/// reference, is read as follows:
+///
+/// - In a plain **value**, each such character is dropped, as KeePass
+///   does. An attachment's name is read as a value. A protected value is
+///   stored as base64, so its plaintext keeps every character.
+/// - In a **key** (a custom field's name, or the key of a custom data
+///   item on the database, a group or an entry), each such character is
+///   replaced with U+FFFD (`'\u{FFFD}'`). The read is lossy but visible:
+///   the field still opens under a name that shows something was there,
+///   and a replaced key never becomes a standard field name (`Title`,
+///   `UserName`, `Password`, `URL`, `Notes`) or takes the name of another
+///   key. (Keys the file wrote legally are kept as written, duplicates
+///   included.) If the
+///   replaced key equals another key in the same collection (the other
+///   fields of the same entry or history snapshot, or the other custom
+///   data items of the same owner), it gets the first of `" (2)"`,
+///   `" (3)"`, ... that no key in the collection has. Which replaced key
+///   keeps the bare name is deterministic: they take names in the order
+///   of the keys as written, so it doesn't depend on document order
+///   (except between keys written identically, which take names in
+///   document order). A key the file wrote legally always keeps its
+///   name. Each history snapshot is numbered on its own, so where
+///   versions of an entry hold different sets of colliding keys, one
+///   written key can take a different number in the live entry than in
+///   a snapshot.
+///
+/// The encoder writes a replaced key as it now reads, so a decoded vault
+/// saves; it refuses a key that isn't already KDBX text (see
+/// [`crate::model::is_kdbx_text`]), which only a caller can introduce.
 ///
 /// # Errors
 ///
@@ -424,6 +459,9 @@ fn read_entry<R: std::io::BufRead>(
         unknown_xml: Vec::new(),
     };
 
+    // Custom fields whose key had characters replaced: see
+    // `make_replaced_keys_unique`.
+    let mut replaced_keys = Vec::new();
     let mut depth: i32 = 0;
 
     loop {
@@ -440,7 +478,13 @@ fn read_entry<R: std::io::BufRead>(
                         }
                         "String" => {
                             let (key, value, protected) = read_string_kv(reader, buf, cipher)?;
-                            assign_well_known_field(&mut entry, &key, value, protected);
+                            if let Some(written) = key.written {
+                                // A replaced key holds U+FFFD, so it is
+                                // never a standard field name and
+                                // `assign_well_known_field` pushes it.
+                                replaced_keys.push((entry.custom_fields.len(), written));
+                            }
+                            assign_well_known_field(&mut entry, &key.key, value, protected);
                             continue;
                         }
                         "Binary" => {
@@ -556,6 +600,9 @@ fn read_entry<R: std::io::BufRead>(
             }
             Ok(Event::End(_)) => {
                 if depth == 0 {
+                    make_replaced_keys_unique(&mut entry.custom_fields, replaced_keys, |f| {
+                        &mut f.key
+                    });
                     return Ok(entry);
                 }
                 depth -= 1;
@@ -663,8 +710,11 @@ fn read_string_kv<R: std::io::BufRead>(
     reader: &mut Reader<R>,
     buf: &mut Vec<u8>,
     cipher: &mut InnerStreamCipher,
-) -> Result<(String, String, bool), XmlError> {
-    let mut key = String::new();
+) -> Result<(ReadKey, String, bool), XmlError> {
+    let mut key = ReadKey {
+        key: String::new(),
+        written: None,
+    };
     let mut value = String::new();
     let mut protected = false;
 
@@ -908,24 +958,84 @@ fn read_text<R: std::io::BufRead>(
     Ok(text)
 }
 
+/// A key (a `<String>` or custom data `<Key>`) as [`read_key`] read it.
+struct ReadKey {
+    /// The key, with each character a KDBX file can't hold replaced by
+    /// [`char::REPLACEMENT_CHARACTER`].
+    key: String,
+    /// The key as the file wrote it, when that held such a character and
+    /// so `key` differs from it. `None` when nothing was replaced.
+    written: Option<String>,
+}
+
 /// Read a key (a `<String>` or custom data `<Key>`) as [`read_text`] does,
-/// but refuse one holding a character a KDBX file can't, rather than drop
-/// it: dropping could turn `Password&#x1;` into `Password` and let its
-/// value replace the entry's password, or merge two keys into one. Line
-/// breaks are still normalised. The encoder refuses such a key too.
+/// but replace each character a KDBX file can't hold with U+FFFD rather
+/// than drop it. Dropping could turn `Password&#x1;` into `Password` and
+/// let its value replace the entry's password, or merge two keys into
+/// one; a replaced key holds U+FFFD, so it is never a standard field
+/// name. Line breaks are still normalised. Two keys can still be equal
+/// once replaced: see [`make_replaced_keys_unique`].
 fn read_key<R: std::io::BufRead>(
     reader: &mut Reader<R>,
     buf: &mut Vec<u8>,
-) -> Result<String, XmlError> {
-    let mut key = read_raw_text(reader, buf)?;
-    if !key.chars().all(is_kdbx_text_char) {
-        return Err(XmlError::InvalidValue {
-            element: "Key",
-            detail: "key holds characters XML 1.0 doesn't allow".to_owned(),
-        });
+) -> Result<ReadKey, XmlError> {
+    let written = read_raw_text(reader, buf)?;
+    if written.chars().all(is_kdbx_text_char) {
+        let mut key = written;
+        retain_kdbx_text(&mut key);
+        return Ok(ReadKey { key, written: None });
     }
+    let mut key: String = written
+        .chars()
+        .map(|c| {
+            if is_kdbx_text_char(c) {
+                c
+            } else {
+                char::REPLACEMENT_CHARACTER
+            }
+        })
+        .collect();
     retain_kdbx_text(&mut key);
-    Ok(key)
+    Ok(ReadKey {
+        key,
+        written: Some(written),
+    })
+}
+
+/// Give every key in `replaced` a name no other key in `items` has.
+///
+/// `replaced` lists the items (by index) whose key [`read_key`] replaced
+/// characters in, each with the key as the file wrote it. Every other
+/// item keeps its key. A replaced key that equals another key (one the
+/// file wrote that way, or another replaced one) gets the first free
+/// `" (2)"`, `" (3)"`, ... suffix, from [`UniqueNames`].
+///
+/// Deterministic: the replaced keys take names in the order of the keys
+/// as written (then of document order, for keys written identically),
+/// so which one keeps the bare name doesn't depend on where it sits in
+/// the file.
+fn make_replaced_keys_unique<T>(
+    items: &mut [T],
+    mut replaced: Vec<(usize, String)>,
+    key: impl Fn(&mut T) -> &mut String,
+) {
+    if replaced.is_empty() {
+        return;
+    }
+    let replaced_indices: HashSet<usize> = replaced.iter().map(|(i, _)| *i).collect();
+    let mut names = UniqueNames::new(
+        items
+            .iter_mut()
+            .enumerate()
+            .filter(|(i, _)| !replaced_indices.contains(i))
+            .map(|(_, item)| key(item).clone()),
+    );
+    // Stable, and `replaced` is in document order: ties keep it.
+    replaced.sort_by(|(_, a), (_, b)| a.cmp(b));
+    for (index, _) in replaced {
+        let slot = key(&mut items[index]);
+        *slot = names.claim(slot);
+    }
 }
 
 /// Collect an element's text, entity and character references resolved,
@@ -1651,6 +1761,9 @@ fn read_custom_data<R: std::io::BufRead>(
     buf: &mut Vec<u8>,
 ) -> Result<Vec<CustomDataItem>, XmlError> {
     let mut out = Vec::new();
+    // Items whose key had characters replaced: see
+    // `make_replaced_keys_unique`.
+    let mut replaced_keys = Vec::new();
     let mut depth: i32 = 0;
     loop {
         match reader.read_event_into(buf) {
@@ -1658,7 +1771,10 @@ fn read_custom_data<R: std::io::BufRead>(
             Ok(Event::Start(e)) => {
                 let name = tag_name(&e)?;
                 if depth == 0 && name == "Item" {
-                    if let Some(item) = read_custom_data_item(reader, buf)? {
+                    if let Some((item, written)) = read_custom_data_item(reader, buf)? {
+                        if let Some(written) = written {
+                            replaced_keys.push((out.len(), written));
+                        }
                         out.push(item);
                     }
                     continue;
@@ -1667,6 +1783,7 @@ fn read_custom_data<R: std::io::BufRead>(
             }
             Ok(Event::End(_)) => {
                 if depth == 0 {
+                    make_replaced_keys_unique(&mut out, replaced_keys, |item| &mut item.key);
                     return Ok(out);
                 }
                 depth -= 1;
@@ -1680,11 +1797,13 @@ fn read_custom_data<R: std::io::BufRead>(
     }
 }
 
+/// Read one custom data `<Item>`, with the key as the file wrote it when
+/// [`read_key`] replaced characters in it.
 fn read_custom_data_item<R: std::io::BufRead>(
     reader: &mut Reader<R>,
     buf: &mut Vec<u8>,
-) -> Result<Option<CustomDataItem>, XmlError> {
-    let mut key: Option<String> = None;
+) -> Result<Option<(CustomDataItem, Option<String>)>, XmlError> {
+    let mut key: Option<ReadKey> = None;
     let mut value: Option<String> = None;
     let mut last_modified: Option<DateTime<Utc>> = None;
     let mut depth: i32 = 0;
@@ -1694,13 +1813,12 @@ fn read_custom_data_item<R: std::io::BufRead>(
             Ok(Event::Start(e)) => {
                 let name = tag_name(&e)?;
                 if depth == 0 {
-                    let text = if name == "Key" {
-                        read_key(reader, buf)?
-                    } else {
-                        read_text(reader, buf)?
-                    };
+                    if name == "Key" {
+                        key = Some(read_key(reader, buf)?);
+                        continue;
+                    }
+                    let text = read_text(reader, buf)?;
                     match name.as_str() {
-                        "Key" => key = Some(text),
                         "Value" => value = Some(text),
                         "LastModificationTime" => {
                             last_modified =
@@ -1715,11 +1833,14 @@ fn read_custom_data_item<R: std::io::BufRead>(
             Ok(Event::End(_)) => {
                 if depth == 0 {
                     return Ok(match (key, value) {
-                        (Some(key), Some(value)) => Some(CustomDataItem {
-                            key,
-                            value,
-                            last_modified,
-                        }),
+                        (Some(key), Some(value)) => Some((
+                            CustomDataItem {
+                                key: key.key,
+                                value,
+                                last_modified,
+                            },
+                            key.written,
+                        )),
                         _ => None,
                     });
                 }
@@ -2413,24 +2534,237 @@ mod tests {
         );
     }
 
-    /// A key holding a character XML 1.0 doesn't allow is refused, not
-    /// cleaned: cleaning `Password&#x1;` would let its value replace the
-    /// entry's password.
+    /// The replacement for a character a KDBX key can't hold.
+    const FFFD: char = char::REPLACEMENT_CHARACTER;
+
+    /// The custom fields of `entry` as `(key, value)` pairs, in order.
+    fn fields(entry: &Entry) -> Vec<(String, String)> {
+        entry
+            .custom_fields
+            .iter()
+            .map(|f| (f.key.clone(), f.value.clone()))
+            .collect()
+    }
+
+    /// The custom data of an owner as `(key, value)` pairs, in order.
+    fn items(custom_data: &[CustomDataItem]) -> Vec<(String, String)> {
+        custom_data
+            .iter()
+            .map(|i| (i.key.clone(), i.value.clone()))
+            .collect()
+    }
+
+    fn pairs(expected: &[(&str, &str)]) -> Vec<(String, String)> {
+        expected
+            .iter()
+            .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
+            .collect()
+    }
+
+    fn decode_entry(entry_body: &str) -> Entry {
+        let vault = decode_vault(doc_with_entry(entry_body).as_bytes()).expect("decode");
+        vault.root.entries[0].clone()
+    }
+
+    /// A key holding a character XML 1.0 doesn't allow opens with U+FFFD
+    /// in its place, raw or as a reference, and never as the name it would
+    /// become if the character were dropped: `Password&#x1;` dropped to
+    /// `Password` would replace the entry's password.
     #[test]
-    fn a_key_that_isnt_kdbx_text_is_refused() {
-        let field = doc_with_entry(
+    fn an_illegal_character_in_a_key_reads_as_the_replacement_character() {
+        let entry = decode_entry(
             "<String><Key>Password</Key><Value>real</Value></String>\
-             <String><Key>Password&#x1;</Key><Value>other</Value></String>",
+             <String><Key>Password&#x1;</Key><Value>other</Value></String>\
+             <String><Key>Pass\u{C}word</Key><Value>raw</Value></String>\
+             <String><Key>&#xFFFF;</Key><Value>only</Value></String>",
         );
-        let custom_data = doc_with_entry(
-            "<CustomData><Item><Key>k&#x1;</Key><Value>v</Value></Item></CustomData>",
+        assert_eq!(entry.password, "real");
+        assert_eq!(
+            fields(&entry),
+            pairs(&[
+                ("Password\u{FFFD}", "other"),
+                ("Pass\u{FFFD}word", "raw"),
+                ("\u{FFFD}", "only"),
+            ])
         );
-        for xml in [field, custom_data] {
-            match decode_vault(xml.as_bytes()) {
-                Err(XmlError::InvalidValue { element, .. }) => assert_eq!(element, "Key"),
-                other => panic!("expected InvalidValue, got {other:?}"),
-            }
+    }
+
+    /// A replaced key is never a standard field name, so its value never
+    /// lands in a standard field.
+    #[test]
+    fn a_replaced_key_never_becomes_a_standard_field_name() {
+        use std::fmt::Write as _;
+        const STANDARD: [&str; 5] = ["Title", "UserName", "Password", "URL", "Notes"];
+        let mut body = String::new();
+        for name in STANDARD {
+            write!(
+                body,
+                "<String><Key>{name}</Key><Value>real</Value></String>\
+                 <String><Key>{name}&#x1;</Key><Value>other</Value></String>\
+                 <String><Key>&#x1;{name}</Key><Value>other</Value></String>"
+            )
+            .expect("write to a String");
         }
+        let entry = decode_entry(&body);
+        for standard in [
+            &entry.title,
+            &entry.username,
+            &entry.password,
+            &entry.url,
+            &entry.notes,
+        ] {
+            assert_eq!(standard, "real");
+        }
+        assert_eq!(entry.custom_fields.len(), 2 * STANDARD.len());
+        for field in &entry.custom_fields {
+            assert!(field.key.contains(FFFD), "{:?}", field.key);
+            assert!(!STANDARD.contains(&field.key.as_str()), "{:?}", field.key);
+        }
+    }
+
+    /// Two keys equal once replaced both open: the one that sorts first as
+    /// written keeps the bare name and the other is numbered, whichever
+    /// order the file wrote them in.
+    #[test]
+    fn keys_that_collide_once_replaced_are_numbered_independent_of_order() {
+        let one = "<String><Key>A&#x1;</Key><Value>one</Value></String>";
+        let two = "<String><Key>A&#x2;</Key><Value>two</Value></String>";
+        let three = "<String><Key>A&#x3;</Key><Value>three</Value></String>";
+        let by_key = |body: String| {
+            let mut got = fields(&decode_entry(&body));
+            got.sort();
+            got
+        };
+        let expected = pairs(&[
+            ("A\u{FFFD}", "one"),
+            ("A\u{FFFD} (2)", "two"),
+            ("A\u{FFFD} (3)", "three"),
+        ]);
+        assert_eq!(by_key(format!("{one}{two}{three}")), expected);
+        assert_eq!(by_key(format!("{three}{one}{two}")), expected);
+        assert_eq!(by_key(format!("{two}{three}{one}")), expected);
+    }
+
+    /// A key the file wrote legally keeps its name, even when it is what
+    /// a replaced key turns into, and wherever it sits in the file: the
+    /// replaced key takes the first number no key has.
+    #[test]
+    fn a_replaced_key_never_takes_a_legal_keys_name() {
+        let legal = "<String><Key>A\u{FFFD}</Key><Value>legal</Value></String>\
+                     <String><Key>A\u{FFFD} (2)</Key><Value>legal 2</Value></String>";
+        let replaced = "<String><Key>A&#x1;</Key><Value>replaced</Value></String>";
+        for body in [format!("{legal}{replaced}"), format!("{replaced}{legal}")] {
+            let mut got = fields(&decode_entry(&body));
+            got.sort();
+            assert_eq!(
+                got,
+                pairs(&[
+                    ("A\u{FFFD}", "legal"),
+                    ("A\u{FFFD} (2)", "legal 2"),
+                    ("A\u{FFFD} (3)", "replaced"),
+                ])
+            );
+        }
+    }
+
+    /// Numbering stays linear in the number of keys sharing a base: a
+    /// file can hold any number of them, and probing from `" (2)"` for
+    /// each one would make this many take minutes.
+    #[test]
+    fn many_keys_that_collide_once_replaced_open_promptly() {
+        const KEYS: usize = 20_000;
+        let body = "<String><Key>A&#x1;</Key><Value>v</Value></String>".repeat(KEYS);
+        let entry = decode_entry(&body);
+        assert_eq!(entry.custom_fields.len(), KEYS);
+        assert_eq!(entry.custom_fields[0].key, "A\u{FFFD}");
+        assert_eq!(
+            entry.custom_fields[KEYS - 1].key,
+            format!("A\u{FFFD} ({KEYS})")
+        );
+    }
+
+    /// Line breaks in a replaced key are normalised like any other text.
+    #[test]
+    fn a_replaced_key_still_has_its_line_breaks_normalised() {
+        let entry = decode_entry("<String><Key>A&#x1;\r\nB\rC</Key><Value>v</Value></String>");
+        assert_eq!(fields(&entry), pairs(&[("A\u{FFFD}\nB\nC", "v")]));
+    }
+
+    /// Custom data keys on the database, a group and an entry get the same
+    /// replacement and numbering, each owner's items a collection of their
+    /// own.
+    #[test]
+    fn custom_data_keys_are_replaced_and_numbered_per_owner() {
+        let data = "<CustomData>\
+                    <Item><Key>k&#x2;</Key><Value>two</Value></Item>\
+                    <Item><Key>k\u{FFFD}</Key><Value>legal</Value></Item>\
+                    <Item><Key>k&#x1;</Key><Value>one</Value></Item>\
+                    </CustomData>";
+        let xml = format!(
+            "<KeePassFile><Meta><Generator>G</Generator>{data}</Meta><Root><Group>\
+             <UUID>AAAAAAAAAAAAAAAAAAAAAA==</UUID><Name>R</Name>{data}\
+             <Entry><UUID>AAAAAAAAAAAAAAAAAAAAAQ==</UUID>{data}</Entry>\
+             </Group></Root></KeePassFile>"
+        );
+        let vault = decode_vault(xml.as_bytes()).expect("decode");
+        let expected = pairs(&[
+            ("k\u{FFFD} (3)", "two"),
+            ("k\u{FFFD}", "legal"),
+            ("k\u{FFFD} (2)", "one"),
+        ]);
+        assert_eq!(items(&vault.meta.custom_data), expected);
+        assert_eq!(items(&vault.root.custom_data), expected);
+        assert_eq!(items(&vault.root.entries[0].custom_data), expected);
+    }
+
+    /// A history snapshot's fields are a collection of their own: a
+    /// replaced key there is numbered against the snapshot's other keys,
+    /// not the live entry's.
+    #[test]
+    fn history_snapshot_keys_are_replaced_and_numbered_per_snapshot() {
+        let snapshot = |extra: &str| {
+            format!(
+                "<Entry><UUID>AAAAAAAAAAAAAAAAAAAAAQ==</UUID>\
+                 <String><Key>A&#x1;</Key><Value>old</Value></String>{extra}</Entry>"
+            )
+        };
+        let entry = decode_entry(&format!(
+            "<String><Key>A&#x1;</Key><Value>live</Value></String>\
+             <History>{}{}</History>",
+            snapshot(""),
+            snapshot("<String><Key>A&#x2;</Key><Value>older</Value></String>"),
+        ));
+        assert_eq!(fields(&entry), pairs(&[("A\u{FFFD}", "live")]));
+        assert_eq!(fields(&entry.history[0]), pairs(&[("A\u{FFFD}", "old")]));
+        assert_eq!(
+            fields(&entry.history[1]),
+            pairs(&[("A\u{FFFD}", "old"), ("A\u{FFFD} (2)", "older")])
+        );
+    }
+
+    /// A vault holding replaced keys saves, and reads back with the same
+    /// keys: the encoder's refusal of a key that isn't KDBX text never
+    /// trips on what the decoder produced.
+    #[test]
+    fn a_vault_with_replaced_keys_saves_and_reads_back_unchanged() {
+        let entry_body = "<String><Key>A&#x1;</Key><Value>one</Value></String>\
+                          <String><Key>A&#x2;</Key><Value>two</Value></String>\
+                          <CustomData><Item><Key>k&#xC;</Key><Value>v</Value></Item></CustomData>\
+                          <History><Entry><UUID>AAAAAAAAAAAAAAAAAAAAAQ==</UUID>\
+                          <String><Key>A&#xFFFE;</Key><Value>old</Value></String>\
+                          </Entry></History>";
+        let once = decode_vault(doc_with_entry(entry_body).as_bytes()).expect("decode");
+        let bytes = crate::xml::encoder::encode_vault(&once).expect("encode");
+        let twice = decode_vault(&bytes).expect("decode again");
+        let (a, b) = (&once.root.entries[0], &twice.root.entries[0]);
+        assert_eq!(fields(a), fields(b));
+        assert_eq!(items(&a.custom_data), items(&b.custom_data));
+        assert_eq!(fields(&a.history[0]), fields(&b.history[0]));
+        assert_eq!(
+            fields(b),
+            pairs(&[("A\u{FFFD}", "one"), ("A\u{FFFD} (2)", "two")])
+        );
+        assert_eq!(items(&b.custom_data), pairs(&[("k\u{FFFD}", "v")]));
     }
 
     /// Without the refusal, every `<Entry><History>` level recursed once

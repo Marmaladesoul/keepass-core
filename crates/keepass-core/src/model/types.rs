@@ -7,6 +7,8 @@
 //! `group`, `vault`, `meta`) can share these without one having to
 //! depend on another for what is essentially scalar plumbing.
 
+use std::collections::{HashMap, HashSet};
+
 use chrono::{DateTime, TimeZone as _, Utc};
 use thiserror::Error;
 use uuid::Uuid;
@@ -281,8 +283,11 @@ pub fn kdbx_timestamp_from_unix_secs(unix_secs: i64) -> DateTime<Utc> {
 /// XML 1.0 has no escape for the others (most C0 controls), and a strict
 /// reader refuses a whole document that holds one, so KeePass and KeePassXC
 /// leave them out on save. This crate keeps every plain text value inside
-/// this set: the decoder drops the others as it reads (see
+/// this set: the decoder drops the others from values as it reads (see
 /// [`retain_kdbx_text`]), and the encoder leaves them out as it writes.
+/// Keys are the exception on read: the decoder replaces each such
+/// character in a key with U+FFFD rather than drop it (see
+/// [`crate::xml::decode_vault_with_cipher`]).
 /// Protected values are exempt: they are stored as base64, so any
 /// character survives.
 #[must_use]
@@ -316,6 +321,60 @@ pub fn retain_kdbx_text(s: &mut String) {
 #[must_use]
 pub fn is_kdbx_text(s: &str) -> bool {
     !s.contains('\r') && s.chars().all(is_kdbx_text_char)
+}
+
+// ---------------------------------------------------------------------------
+// Unique names
+// ---------------------------------------------------------------------------
+
+/// The number [`UniqueNames::claim`] gives the first name it has to
+/// number: the name it was asked for counts as the first, so its first
+/// duplicate is the second.
+const FIRST_DUPLICATE_NUMBER: u64 = 2;
+
+/// The names in one collection, handing out new ones that are unique in
+/// it: `"name"` if free, else the first free of `"name (2)"`,
+/// `"name (3)"`, ...
+///
+/// One rule for every place that has to make a name unique within a
+/// collection, so they all number duplicates the same way.
+pub(crate) struct UniqueNames {
+    taken: HashSet<String>,
+    /// Per base name, the number to try first: every lower one is taken.
+    /// Names are only ever added, so this stays true, and it keeps
+    /// claiming linear however many names share a base (a file can hold
+    /// any number of them).
+    next_number: HashMap<String, u64>,
+}
+
+impl UniqueNames {
+    /// A collection already holding `taken`.
+    pub(crate) fn new(taken: impl IntoIterator<Item = String>) -> Self {
+        Self {
+            taken: taken.into_iter().collect(),
+            next_number: HashMap::new(),
+        }
+    }
+
+    /// `base` if no name in the collection is `base`, else the first free
+    /// `"base (n)"` from n = 2; either way, now taken.
+    pub(crate) fn claim(&mut self, base: &str) -> String {
+        if self.taken.insert(base.to_owned()) {
+            return base.to_owned();
+        }
+        let number = self
+            .next_number
+            .entry(base.to_owned())
+            .or_insert(FIRST_DUPLICATE_NUMBER);
+        // Ends: the collection holds finitely many names.
+        loop {
+            let candidate = format!("{base} ({number})");
+            *number += 1;
+            if self.taken.insert(candidate.clone()) {
+                return candidate;
+            }
+        }
+    }
 }
 
 /// XML 1.0 §2.11 end-of-line normalisation. Translates the two-byte
@@ -449,5 +508,27 @@ impl CustomDataItem {
             value,
             last_modified,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_free_name_is_claimed_as_it_is() {
+        let mut names = UniqueNames::new(["B".to_owned()]);
+        assert_eq!(names.claim("A"), "A");
+    }
+
+    #[test]
+    fn a_taken_name_is_numbered_from_two_skipping_taken_numbers() {
+        let mut names = UniqueNames::new(["A", "A (2)", "A (4)"].map(str::to_owned));
+        assert_eq!(names.claim("A"), "A (3)");
+        assert_eq!(names.claim("A"), "A (5)");
+        assert_eq!(names.claim("A (2)"), "A (2) (2)");
+        let mut names = UniqueNames::new([]);
+        assert_eq!(names.claim("A"), "A");
+        assert_eq!(names.claim("A"), "A (2)");
     }
 }
