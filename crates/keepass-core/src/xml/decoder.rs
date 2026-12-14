@@ -104,13 +104,17 @@ pub fn decode_vault(xml: &[u8]) -> Result<Vault, XmlError> {
 /// [`is_kdbx_text_char`]), whether written raw or as a character
 /// reference, is read as follows:
 ///
-/// - In a **value**, each such character is dropped, as KeePass does.
+/// - In a plain **value**, each such character is dropped, as KeePass
+///   does. An attachment's name is read as a value. A protected value is
+///   stored as base64, so its plaintext keeps every character.
 /// - In a **key** (a custom field's name, or the key of a custom data
 ///   item on the database, a group or an entry), each such character is
 ///   replaced with U+FFFD (`'\u{FFFD}'`). The read is lossy but visible:
 ///   the field still opens under a name that shows something was there,
-///   and it never becomes a standard field name (`Title`, `UserName`,
-///   `Password`, `URL`, `Notes`) or merges with another key. If the
+///   and a replaced key never becomes a standard field name (`Title`,
+///   `UserName`, `Password`, `URL`, `Notes`) or takes the name of another
+///   key. (Keys the file wrote legally are kept as written, duplicates
+///   included.) If the
 ///   replaced key equals another key in the same collection (the other
 ///   fields of the same entry or history snapshot, or the other custom
 ///   data items of the same owner), it gets the first of `" (2)"`,
@@ -119,7 +123,10 @@ pub fn decode_vault(xml: &[u8]) -> Result<Vault, XmlError> {
 ///   of the keys as written, so it doesn't depend on document order
 ///   (except between keys written identically, which take names in
 ///   document order). A key the file wrote legally always keeps its
-///   name.
+///   name. Each history snapshot is numbered on its own, so where
+///   versions of an entry hold different sets of colliding keys, one
+///   written key can take a different number in the live entry than in
+///   a snapshot.
 ///
 /// The encoder writes a replaced key as it now reads, so a decoded vault
 /// saves; it refuses a key that isn't already KDBX text (see
@@ -1023,9 +1030,8 @@ fn make_replaced_keys_unique<T>(
             .filter(|(i, _)| !replaced_indices.contains(i))
             .map(|(_, item)| key(item).clone()),
     );
-    replaced.sort_by(|(a_index, a_written), (b_index, b_written)| {
-        a_written.cmp(b_written).then(a_index.cmp(b_index))
-    });
+    // Stable, and `replaced` is in document order: ties keep it.
+    replaced.sort_by(|(_, a), (_, b)| a.cmp(b));
     for (index, _) in replaced {
         let slot = key(&mut items[index]);
         *slot = names.claim(slot);
