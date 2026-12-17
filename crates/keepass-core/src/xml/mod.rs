@@ -155,7 +155,7 @@ pub(crate) enum NoCharacter {
 }
 
 /// The UTF-16 code units that start a surrogate pair.
-const HIGH_SURROGATES: std::ops::Range<u16> = 0xD800..0xDC00;
+pub(crate) const HIGH_SURROGATES: std::ops::Range<u16> = 0xD800..0xDC00;
 
 /// Element text being collected from text events and references.
 pub(crate) struct RawText {

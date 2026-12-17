@@ -27,13 +27,16 @@
 //! event stream with a small manual state machine. No DOM allocation,
 //! constant-ish memory regardless of vault size.
 
+use std::borrow::Cow;
 use std::collections::HashSet;
+use std::fmt::Write as _;
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64;
 use chrono::{DateTime, Utc};
 use quick_xml::Reader;
-use quick_xml::events::{BytesStart, Event};
+use quick_xml::events::attributes::Attribute;
+use quick_xml::events::{BytesCData, BytesStart, BytesText, Event};
 use uuid::Uuid;
 
 use super::reader::XmlError;
@@ -1246,63 +1249,86 @@ fn is_meta_singleton_child(name: &str) -> bool {
 /// Unknown self-closing elements (`<Foo/>`) are captured separately
 /// through [`capture_unknown_empty`]; this helper requires a matching
 /// end tag.
+///
+/// Characters XML doesn't allow (see [`is_kdbx_text_char`]) are left
+/// out as the subtree is captured, whether written raw, as a character
+/// reference, or as a reference that names no character, in text,
+/// attribute values, CDATA and comments alike; see [`legal_escaped`].
+/// So the encoder, which writes a capture back verbatim, never writes
+/// them. The file is never refused over one.
 fn capture_unknown_subtree<R: std::io::BufRead>(
     reader: &mut Reader<R>,
     start: BytesStart<'_>,
 ) -> Result<UnknownElement, XmlError> {
     let tag = tag_name(&start)?;
     let mut out = quick_xml::Writer::new(std::io::Cursor::new(Vec::new()));
-    out.write_event(Event::Start(start))
-        .map_err(|e| XmlError::Malformed(e.to_string()))?;
+    let write = |out: &mut quick_xml::Writer<_>, event: Event<'_>| {
+        out.write_event(event)
+            .map_err(|e| XmlError::Malformed(e.to_string()))
+    };
+    write(&mut out, Event::Start(legal_start(start)))?;
     let mut depth: i32 = 0;
     let mut inner_buf = Vec::new();
+    // Text and references as written, joined so a surrogate pair split
+    // across two references can be read whole; see `legal_escaped`.
+    let mut text_run = String::new();
     loop {
-        match reader.read_event_into(&mut inner_buf) {
-            Err(e) => return Err(XmlError::Malformed(e.to_string())),
-            Ok(Event::Start(e)) => {
-                depth += 1;
-                out.write_event(Event::Start(e))
-                    .map_err(|e| XmlError::Malformed(e.to_string()))?;
+        let event = reader
+            .read_event_into(&mut inner_buf)
+            .map_err(|e| XmlError::Malformed(e.to_string()))?;
+        match event {
+            Event::Text(t) => {
+                text_run.push_str(&t.decode().map_err(|e| XmlError::Malformed(e.to_string()))?);
+                inner_buf.clear();
+                continue;
             }
-            Ok(Event::End(e)) => {
+            // quick-xml reports `&amp;`, `&#xD;` and the like as their own
+            // event between two text events; keep each as written, or
+            // "R&amp;D" would come back as "RD".
+            Event::GeneralRef(r) => {
+                let name = r.decode().map_err(|e| XmlError::Malformed(e.to_string()))?;
+                text_run.push('&');
+                text_run.push_str(&name);
+                text_run.push(';');
+                inner_buf.clear();
+                continue;
+            }
+            _ => {}
+        }
+        if !text_run.is_empty() {
+            let legal = legal_escaped(&text_run).into_owned();
+            write(&mut out, Event::Text(BytesText::from_escaped(legal)))?;
+            text_run.clear();
+        }
+        match event {
+            Event::Start(e) => {
+                depth += 1;
+                write(&mut out, Event::Start(legal_start(e)))?;
+            }
+            Event::End(e) => {
+                write(&mut out, Event::End(e))?;
                 if depth == 0 {
-                    out.write_event(Event::End(e))
-                        .map_err(|e| XmlError::Malformed(e.to_string()))?;
                     break;
                 }
                 depth -= 1;
-                out.write_event(Event::End(e))
-                    .map_err(|e| XmlError::Malformed(e.to_string()))?;
             }
-            Ok(Event::Empty(e)) => {
-                out.write_event(Event::Empty(e))
-                    .map_err(|e| XmlError::Malformed(e.to_string()))?;
+            Event::Empty(e) => write(&mut out, Event::Empty(legal_start(e)))?,
+            Event::CData(t) => {
+                let text = t.decode().map_err(|e| XmlError::Malformed(e.to_string()))?;
+                let legal = without_illegal_chars(&text).into_owned();
+                write(&mut out, Event::CData(BytesCData::new(legal)))?;
             }
-            Ok(Event::Text(t)) => {
-                out.write_event(Event::Text(t))
-                    .map_err(|e| XmlError::Malformed(e.to_string()))?;
+            Event::Comment(t) => {
+                let text = t.decode().map_err(|e| XmlError::Malformed(e.to_string()))?;
+                let legal = without_illegal_chars(&text).into_owned();
+                write(&mut out, Event::Comment(BytesText::from_escaped(legal)))?;
             }
-            // quick-xml reports `&amp;`, `&#xD;` and the like as their own
-            // event between two text events; re-emit each unchanged, or
-            // "R&amp;D" would come back as "RD".
-            Ok(Event::GeneralRef(r)) => {
-                out.write_event(Event::GeneralRef(r))
-                    .map_err(|e| XmlError::Malformed(e.to_string()))?;
-            }
-            Ok(Event::CData(t)) => {
-                out.write_event(Event::CData(t))
-                    .map_err(|e| XmlError::Malformed(e.to_string()))?;
-            }
-            Ok(Event::Comment(t)) => {
-                out.write_event(Event::Comment(t))
-                    .map_err(|e| XmlError::Malformed(e.to_string()))?;
-            }
-            Ok(Event::Eof) => {
+            Event::Eof => {
                 return Err(XmlError::Malformed(format!("EOF inside unknown <{tag}>")));
             }
             // PIs and nested declarations are illegal inside a KeePass
             // element; drop them rather than refuse the document.
-            Ok(_) => {}
+            _ => {}
         }
         inner_buf.clear();
     }
@@ -1318,16 +1344,123 @@ fn capture_unknown_subtree<R: std::io::BufRead>(
 /// one-shot serialise of the `BytesStart` payload as an `Event::Empty`.
 ///
 /// Same fidelity contract as the subtree capture: structural, not
-/// byte-exact.
+/// byte-exact, and without characters XML doesn't allow.
 fn capture_unknown_empty(start: BytesStart<'_>) -> Result<UnknownElement, XmlError> {
     let tag = tag_name(&start)?;
     let mut out = quick_xml::Writer::new(std::io::Cursor::new(Vec::new()));
-    out.write_event(Event::Empty(start))
+    out.write_event(Event::Empty(legal_start(start)))
         .map_err(|e| XmlError::Malformed(e.to_string()))?;
     Ok(UnknownElement {
         tag,
         raw_xml: out.into_inner().into_inner(),
     })
+}
+
+/// `start` with each attribute value passed through [`legal_escaped`].
+///
+/// Attributes this can't parse are kept as written: an unknown element's
+/// attributes are opaque here, and refusing the file over one would be
+/// out of all proportion.
+fn legal_start(start: BytesStart<'_>) -> BytesStart<'_> {
+    let is_legal = |start: &BytesStart<'_>| {
+        start.attributes().with_checks(false).all(|attr| {
+            attr.ok().is_none_or(|a| {
+                std::str::from_utf8(&a.value).map_or(true, |value| {
+                    matches!(legal_escaped(value), Cow::Borrowed(_))
+                })
+            })
+        })
+    };
+    if is_legal(&start) {
+        return start;
+    }
+    let mut cleaned = BytesStart::new(String::from_utf8_lossy(start.name().as_ref()).into_owned());
+    for attr in start.attributes().with_checks(false) {
+        let Ok(attr) = attr else {
+            return start;
+        };
+        let Ok(value) = std::str::from_utf8(&attr.value) else {
+            return start;
+        };
+        cleaned.push_attribute(Attribute {
+            key: attr.key,
+            value: Cow::Owned(legal_escaped(value).into_owned().into_bytes()),
+        });
+    }
+    cleaned
+}
+
+/// `escaped`, XML text or an attribute value as written (references not
+/// yet resolved), without what XML doesn't allow in it:
+///
+/// - each character that isn't KDBX text ([`is_kdbx_text_char`]),
+/// - each character reference to one,
+/// - each reference that names no character: a number past U+10FFFF, or
+///   a UTF-16 surrogate that isn't half of a pair (a high one directly
+///   followed by a low one, which is written instead as one reference to
+///   the character they encode).
+///
+/// Every other reference is kept as written, including an entity name
+/// the decoder doesn't know. Borrowed when nothing was left out.
+fn legal_escaped(escaped: &str) -> Cow<'_, str> {
+    if !escaped.contains('&') {
+        return without_illegal_chars(escaped);
+    }
+    let mut out = String::with_capacity(escaped.len());
+    let mut high_surrogate = None;
+    let mut rest = escaped;
+    while let Some(c) = rest.chars().next() {
+        let reference = if c == '&' {
+            rest.find(';').map(|end| &rest[..=end])
+        } else {
+            None
+        };
+        let Some(reference) = reference else {
+            rest = &rest[c.len_utf8()..];
+            high_surrogate = None;
+            if is_kdbx_text_char(c) {
+                out.push(c);
+            }
+            continue;
+        };
+        rest = &rest[reference.len()..];
+        let name = &reference[1..reference.len() - 1];
+        let resolved = super::resolve_general_ref(name.as_bytes());
+        if let Ok(super::Reference::Surrogate(unit)) = resolved {
+            let joined = high_surrogate
+                .take()
+                .and_then(|high| char::decode_utf16([high, unit]).next())
+                .and_then(Result::ok);
+            if let Some(joined) = joined {
+                // Writing to a String can't fail.
+                let _ = write!(out, "&#x{:X};", u32::from(joined));
+            } else if super::HIGH_SURROGATES.contains(&unit) {
+                high_surrogate = Some(unit);
+            }
+            continue;
+        }
+        high_surrogate = None;
+        match resolved {
+            Ok(super::Reference::Char(c)) if !is_kdbx_text_char(c) => {}
+            Ok(super::Reference::OutOfRange) => {}
+            _ => out.push_str(reference),
+        }
+    }
+    if out == escaped {
+        Cow::Borrowed(escaped)
+    } else {
+        Cow::Owned(out)
+    }
+}
+
+/// `text` without the characters that aren't KDBX text
+/// ([`is_kdbx_text_char`]). Borrowed when it has none.
+fn without_illegal_chars(text: &str) -> Cow<'_, str> {
+    if text.chars().all(is_kdbx_text_char) {
+        Cow::Borrowed(text)
+    } else {
+        Cow::Owned(text.chars().filter(|&c| is_kdbx_text_char(c)).collect())
+    }
 }
 
 /// Allowlist of `<Meta>` child tag names the decoder produces typed
@@ -3077,6 +3210,40 @@ mod tests {
     /// element. Captured as unknown, the stub was written again after the
     /// typed element once the field had a value, so the saved file held
     /// two of it and a last-wins reader saw the empty one.
+    #[test]
+    fn captured_unknown_xml_leaves_out_characters_xml_does_not_allow() {
+        let xml = "<KeePassFile><Meta><Generator>G</Generator>\
+            <Ext a=\"x\u{1}&#x2;y&#x263A;\">t\u{1}&#xB;&amp;&#xD83D;&#xDE00;&#xDE00;&#x110000;&#xD;\u{FFFF}u\
+            <![CDATA[c\u{2}d]]><!--n\u{3}o--><In b=\"\u{4}\"/></Ext>\
+            <Flag v=\"&#x5;\"/></Meta>\
+            <Root><Group><UUID>AAAAAAAAAAAAAAAAAAAAAA==</UUID><Name>R</Name></Group></Root></KeePassFile>";
+        let once = decode_vault(xml.as_bytes()).expect("the file opens");
+        let raw = |tag: &str| {
+            let el = once
+                .meta
+                .unknown_xml
+                .iter()
+                .find(|u| u.tag == tag)
+                .expect(tag);
+            String::from_utf8(el.raw_xml.clone()).expect("utf8")
+        };
+        assert_eq!(
+            raw("Ext"),
+            "<Ext a=\"xy&#x263A;\">t&amp;&#x1F600;&#xD;u<![CDATA[cd]]><!--no--><In b=\"\"/></Ext>"
+        );
+        assert_eq!(raw("Flag"), "<Flag v=\"\"/>");
+        let bytes = crate::xml::encoder::encode_vault(&once).expect("encode");
+        assert!(
+            std::str::from_utf8(&bytes)
+                .unwrap()
+                .chars()
+                .all(crate::model::is_kdbx_text_char),
+            "the saved XML holds no character XML forbids"
+        );
+        let twice = decode_vault(&bytes).expect("re-decode");
+        assert_eq!(twice.meta.unknown_xml, once.meta.unknown_xml);
+    }
+
     #[test]
     fn self_closing_singleton_typed_children_are_not_captured_as_unknown() {
         let xml = br"<KeePassFile>
