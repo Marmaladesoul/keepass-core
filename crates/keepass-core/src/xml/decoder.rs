@@ -193,7 +193,12 @@ pub(crate) fn decode_vault_checking_meta<E: From<XmlError>>(
                     check_meta(&meta)?;
                     stack.pop();
                 } else if stack == ["KeePassFile", "Root", "Group"] && root.is_none() {
-                    root = Some(read_group(&mut reader, &mut buf, cipher, MAX_GROUP_DEPTH)?);
+                    root = Some(read_group(
+                        &mut reader,
+                        &mut buf,
+                        cipher,
+                        super::MAX_GROUP_DEPTH,
+                    )?);
                     stack.pop();
                 } else if stack == ["KeePassFile", "Root", "DeletedObjects"] {
                     deleted_objects = read_deleted_objects(&mut reader, &mut buf)?;
@@ -229,17 +234,6 @@ pub(crate) fn decode_vault_checking_meta<E: From<XmlError>>(
 // Group reader
 // ---------------------------------------------------------------------------
 
-/// Maximum permitted nesting depth of `<Group>` elements in the inner
-/// XML payload.
-///
-/// `read_group` recurses for every nested `<Group>`, so a pathological
-/// (but otherwise-valid) inner XML — already past the HMAC and gzip
-/// bomb guards — that nests a million groups would blow the stack and
-/// abort the process. 64 levels is well past any real-world KeePass
-/// hierarchy and leaves comfortable headroom on every supported
-/// platform's default stack.
-const MAX_GROUP_DEPTH: u32 = 64;
-
 /// Read one `<Group>` and its contents. Assumes the opening `<Group>`
 /// tag has just been consumed by the caller; reads up to and including
 /// the matching `</Group>`.
@@ -249,7 +243,7 @@ const MAX_GROUP_DEPTH: u32 = 64;
 ///
 /// `depth_remaining` is decremented at each nested `<Group>` and the
 /// call returns [`XmlError::Malformed`] when it would reach zero —
-/// see [`MAX_GROUP_DEPTH`].
+/// see [`super::MAX_GROUP_DEPTH`].
 #[allow(clippy::too_many_lines)]
 fn read_group<R: std::io::BufRead>(
     reader: &mut Reader<R>,
@@ -259,7 +253,8 @@ fn read_group<R: std::io::BufRead>(
 ) -> Result<Group, XmlError> {
     if depth_remaining == 0 {
         return Err(XmlError::Malformed(format!(
-            "<Group> nesting exceeds maximum depth of {MAX_GROUP_DEPTH}"
+            "<Group> nesting exceeds maximum depth of {}",
+            super::MAX_GROUP_DEPTH
         )));
     }
     let mut group = Group {
@@ -2478,7 +2473,7 @@ mod tests {
         // Build a payload nesting <Group>…</Group> well past MAX_GROUP_DEPTH.
         // Without the depth guard this would recurse on the stack until
         // it either overflowed or merely chewed unbounded RAM.
-        let depth = (MAX_GROUP_DEPTH as usize) + 16;
+        let depth = (crate::xml::MAX_GROUP_DEPTH as usize) + 16;
         let mut xml =
             String::from(r#"<?xml version="1.0" encoding="UTF-8"?><KeePassFile><Meta/><Root>"#);
         for _ in 0..depth {

@@ -86,8 +86,10 @@ pub fn encode_vault(vault: &Vault) -> Result<Vec<u8>, XmlError> {
 /// outside the range a KDBX file can hold (see
 /// [`crate::model::clamp_to_kdbx_range`]), if a history snapshot carries
 /// history of its own, if a custom field's key holds characters a KDBX file
-/// can't, or (KDBX3 only) if [`Vault::binaries`] holds more
-/// entries than a KDBX3 pool may; and [`XmlError::Malformed`]
+/// can't, if groups nest deeper than [`crate::xml::decode_vault_with_cipher`]
+/// reads (64 levels, the root included), or (KDBX3 only) if
+/// [`Vault::binaries`] holds more entries than a KDBX3 pool may; and
+/// [`XmlError::Malformed`]
 /// if `quick_xml` refuses to write a byte (vanishingly unlikely against
 /// an in-memory `Vec`).
 pub fn encode_vault_with_cipher(
@@ -166,7 +168,7 @@ fn encode_vault_inner(
     };
     write_meta(&mut writer, &vault.meta, pool, header_hash_override)?;
     open(&mut writer, "Root")?;
-    write_group(&mut writer, &vault.root, cipher)?;
+    write_group(&mut writer, &vault.root, cipher, super::MAX_GROUP_DEPTH)?;
     if !vault.deleted_objects.is_empty() {
         write_deleted_objects(&mut writer, &vault.deleted_objects)?;
     }
@@ -389,11 +391,25 @@ fn write_custom_data<W: std::io::Write>(
 // Group / Entry
 // ---------------------------------------------------------------------------
 
+/// Write `group` and its subtree. `depth_remaining` counts the levels
+/// `group` and its descendants may still take, the root starting at
+/// [`super::MAX_GROUP_DEPTH`]: the decoder refuses a deeper tree, so
+/// writing one would make a file that can't be reopened.
 fn write_group<W: std::io::Write>(
     w: &mut Writer<W>,
     group: &Group,
     cipher: &mut InnerStreamCipher,
+    depth_remaining: u32,
 ) -> Result<(), XmlError> {
+    if depth_remaining == 0 {
+        return Err(XmlError::Unencodable {
+            element: "Group",
+            detail: format!(
+                "groups nest deeper than the maximum of {} levels",
+                super::MAX_GROUP_DEPTH
+            ),
+        });
+    }
     open(w, "Group")?;
     write_text_element(w, "UUID", &uuid_to_base64(group.id.0))?;
     write_text_element(w, "Name", &group.name)?;
@@ -439,7 +455,7 @@ fn write_group<W: std::io::Write>(
         write_entry(w, entry, cipher)?;
     }
     for child in &group.groups {
-        write_group(w, child, cipher)?;
+        write_group(w, child, cipher, depth_remaining - 1)?;
     }
     write_unknown_xml(w, &group.unknown_xml)?;
     close(w, "Group")
@@ -1044,6 +1060,38 @@ mod tests {
         vault.binaries.push(vault.binaries[0].clone());
         match encode_vault_kdbx3_with_cipher(&vault, &mut cipher) {
             Err(XmlError::Unencodable { element, .. }) => assert_eq!(element, "Binaries"),
+            other => panic!("expected Unencodable, got {other:?}"),
+        }
+    }
+
+    /// A vault whose groups nest `levels` deep, the root counting as one.
+    fn vault_nested(levels: u32) -> Vault {
+        let mut group = Group::empty(crate::model::GroupId(uuid::Uuid::from_u128(u128::from(
+            levels,
+        ))));
+        for level in (1..levels).rev() {
+            let mut parent = Group::empty(crate::model::GroupId(uuid::Uuid::from_u128(
+                u128::from(level),
+            )));
+            parent.groups.push(group);
+            group = parent;
+        }
+        let mut vault = vault_with_one_entry();
+        vault.root = group;
+        vault
+    }
+
+    #[test]
+    fn groups_nested_as_deep_as_the_decoder_reads_round_trip() {
+        let vault = vault_nested(crate::xml::MAX_GROUP_DEPTH);
+        assert_eq!(round_trip(&vault).root, vault.root);
+    }
+
+    #[test]
+    fn groups_nested_deeper_than_the_decoder_reads_are_refused() {
+        let vault = vault_nested(crate::xml::MAX_GROUP_DEPTH + 1);
+        match encode_vault(&vault) {
+            Err(XmlError::Unencodable { element, .. }) => assert_eq!(element, "Group"),
             other => panic!("expected Unencodable, got {other:?}"),
         }
     }

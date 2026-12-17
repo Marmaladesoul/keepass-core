@@ -36,6 +36,17 @@ pub use reader::{XmlError, extract_generator, extract_text_at_path};
 /// decoder would refuse.
 pub(crate) const MAX_KDBX3_BINARY_POOL_ID: u32 = 0xFFFF;
 
+/// The deepest `<Group>` nesting a document may hold, counting the root
+/// group as the first level.
+///
+/// The decoder reads a nested `<Group>` by recursing, so a document
+/// nesting a million groups (already past the HMAC and gzip-bomb
+/// guards) would overflow the stack and abort the process. 64 levels is
+/// well past any real KeePass hierarchy and leaves comfortable headroom
+/// on every supported platform's default stack. The encoder refuses a
+/// deeper tree, so it never writes a file the decoder would refuse.
+pub(crate) const MAX_GROUP_DEPTH: u32 = 64;
+
 // ---------------------------------------------------------------------------
 // Entity-reference resolution (quick-xml v0.38+ migration)
 // ---------------------------------------------------------------------------
