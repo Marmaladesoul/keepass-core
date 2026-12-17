@@ -50,6 +50,12 @@ pub enum TombstoneReason {
     /// `Meta::HistoryMaxItems` truncation evicted this record.
     QuotaTrim,
     /// Anything else — preserves forward-compat for future code paths.
+    ///
+    /// Also what a reason this version doesn't know (one a newer version
+    /// wrote) reads as, so the list holding it still parses and its
+    /// tombstones still apply. Such a reason is written back as `other`;
+    /// the merge never acts on the reason, only on `(mtime, hash)`.
+    #[serde(other)]
     Other,
 }
 
@@ -845,6 +851,26 @@ mod tests {
 
     fn ts(year: i32, month: u32, day: u32) -> DateTime<Utc> {
         Utc.with_ymd_and_hms(year, month, day, 0, 0, 0).unwrap()
+    }
+
+    #[test]
+    fn a_reason_this_version_does_not_know_reads_as_other() {
+        let mut cd: Vec<CustomDataItem> = Vec::new();
+        let tombstones = vec![HistoryTombstone {
+            mtime: Some(ts(2026, 1, 15)),
+            hash: fixed_hash(0xab),
+            at: ts(2026, 5, 24),
+            by: None,
+            reason: TombstoneReason::UserDelete,
+        }];
+        write_tombstones_to_custom_data(&mut cd, &tombstones, None);
+        cd[0].value = cd[0].value.replace("user_delete", "a_future_reason");
+        let parsed = parse_tombstones(&cd).expect("an unknown reason still parses");
+        assert_eq!(parsed[0].reason, TombstoneReason::Other);
+        assert_eq!(
+            (parsed[0].mtime, parsed[0].hash),
+            (tombstones[0].mtime, tombstones[0].hash)
+        );
     }
 
     #[test]

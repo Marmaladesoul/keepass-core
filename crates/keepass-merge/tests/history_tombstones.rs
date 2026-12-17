@@ -9,10 +9,12 @@
 //! for the §8 test list this file implements.
 
 use chrono::{TimeZone, Utc};
-use keepass_core::model::{Entry, EntryId, GroupId, Timestamps, Vault};
+use keepass_core::model::{CustomDataItem, Entry, EntryId, GroupId, Timestamps, Vault};
 use keepass_merge::{
-    HistoryTombstone, Resolution, TOMBSTONE_CUSTOM_DATA_KEY, TombstoneReason,
-    add_history_tombstone, apply_merge, merge, parse_tombstones, reconcile_history_tombstones,
+    ATTACHMENT_TOMBSTONE_CUSTOM_DATA_KEY, HistoryTombstone, ParkConflictsConfig, Resolution,
+    TAG_STATE_CUSTOM_DATA_KEY, TOMBSTONE_CUSTOM_DATA_KEY, TombstoneReason, add_history_tombstone,
+    apply_merge, apply_merge_park_conflicts, merge, parse_attachment_tombstones, parse_tag_state,
+    parse_tombstones, reconcile_history_tombstones,
 };
 use uuid::Uuid;
 
@@ -582,4 +584,101 @@ fn tombstoning_the_attachment_bearing_twin_drops_it_in_the_pre_pass() {
 
     let merged = merge_into(local, &remote);
     assert_eq!(attachment_counts(first_entry(&merged)), vec![0]);
+}
+
+/// The custom data `entry` stores under `key`.
+fn slot(entry: &Entry, key: &str) -> Vec<CustomDataItem> {
+    entry
+        .custom_data
+        .iter()
+        .filter(|item| item.key == key)
+        .cloned()
+        .collect()
+}
+
+#[test]
+fn a_tombstone_list_that_does_not_parse_is_left_as_it_was() {
+    // A value written in a form this version can't read: corrupt, or
+    // from a newer version.
+    let unreadable = "[{\"written by\": \"a newer version\"}]";
+    let hash = "00".repeat(32);
+    let at = "2026-05-05T00:00:00Z";
+    // Each per-entry slot the merge unions, with a value it can read.
+    let slots = [
+        (
+            TOMBSTONE_CUSTOM_DATA_KEY,
+            format!(
+                r#"[{{"mtime":"2026-05-01T00:00:00Z","hash":"{hash}","at":"{at}","reason":"user_delete"}}]"#
+            ),
+        ),
+        (
+            ATTACHMENT_TOMBSTONE_CUSTOM_DATA_KEY,
+            format!(r#"[{{"filename":"f","hash":"{hash}","at":"{at}"}}]"#),
+        ),
+        (
+            TAG_STATE_CUSTOM_DATA_KEY,
+            format!(r#"{{"remove":{{"t":{{"at":"{at}"}}}}}}"#),
+        ),
+    ];
+    for (key, readable) in &slots {
+        let data = [CustomDataItem::new(
+            (*key).to_owned(),
+            readable.clone(),
+            None,
+        )];
+        let parses = match *key {
+            TOMBSTONE_CUSTOM_DATA_KEY => parse_tombstones(&data).is_ok(),
+            ATTACHMENT_TOMBSTONE_CUSTOM_DATA_KEY => parse_attachment_tombstones(&data).is_ok(),
+            _ => parse_tag_state(&data).is_ok(),
+        };
+        assert!(parses, "{key}: the readable value parses");
+    }
+    let old = ("old", (2026, 5, 1));
+    let a = ("a", (2026, 5, 2));
+    // (local, remote) versions of entry 1: remote edited it, local
+    // edited it, or both did (a conflict, parked for the caller).
+    let edited = |title: &str, day: u32| vault_with_entry(1, title, (2026, 5, day), &[old, a]);
+    let unedited = || vault_with_entry(1, "a", (2026, 5, 2), &[old]);
+    let scenarios = [
+        ("remote edited", unedited(), edited("b", 3)),
+        ("local edited", edited("b", 3), unedited()),
+        ("both edited", edited("l", 3), edited("r", 4)),
+    ];
+    for (key, readable) in &slots {
+        for (scenario, local, remote) in &scenarios {
+            for unreadable_on_local in [true, false] {
+                let (mut local, mut remote) = (local.clone(), remote.clone());
+                let (unreadable_side, readable_side) = if unreadable_on_local {
+                    (&mut local, &mut remote)
+                } else {
+                    (&mut remote, &mut local)
+                };
+                for (side, value) in [
+                    (unreadable_side, unreadable),
+                    (readable_side, readable.as_str()),
+                ] {
+                    first_entry_mut(side).custom_data.push(CustomDataItem::new(
+                        (*key).to_owned(),
+                        value.to_owned(),
+                        None,
+                    ));
+                }
+                let local_slot = slot(first_entry(&local), key);
+
+                let outcome = merge(&local, &remote).expect("merge");
+                apply_merge_park_conflicts(
+                    &mut local,
+                    &remote,
+                    &outcome,
+                    &ParkConflictsConfig::with_now(ts(2026, 5, 6)),
+                )
+                .expect("apply");
+                assert_eq!(
+                    slot(first_entry(&local), key),
+                    local_slot,
+                    "{key}, {scenario}, unreadable on local: {unreadable_on_local}"
+                );
+            }
+        }
+    }
 }

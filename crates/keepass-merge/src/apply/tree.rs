@@ -12,11 +12,14 @@ use crate::binary_pool::BinaryPoolRemap;
 use crate::entry_merge::{AttachmentAutoResolution, Side};
 use crate::hash::{entry_content_hash, sha256};
 use crate::history_merge::{Lineage, merge_histories};
+use crate::or_set::{BothSlots, read_both_slots, settle_slot};
 use crate::time::{
     advance_only_max, conservative_edit_wins, later_wins, second_resolution, strictly_after,
 };
 use crate::tombstone::{
-    parse_tombstones, tombstone_set, union_history_tombstones, write_tombstones_to_custom_data,
+    ATTACHMENT_TOMBSTONE_CUSTOM_DATA_KEY, AttachmentTombstone, HistoryTombstone,
+    TAG_STATE_CUSTOM_DATA_KEY, TOMBSTONE_CUSTOM_DATA_KEY, TagState, tombstone_set,
+    union_history_tombstones,
 };
 
 use super::resolution::apply_attachment_resolutions;
@@ -433,12 +436,15 @@ pub(super) fn build_merged_entry(
     // Union the two sides' history tombstones before merging. Both
     // sides' lists must contribute so a deletion issued on either
     // peer survives this merge — see history-tombstones design doc.
-    // Parse failures degrade silently to empty (a corrupt custom_data
-    // value shouldn't crash a merge; the value will be overwritten
-    // by the unioned-and-reserialised list below regardless).
-    let local_ts = parse_tombstones(&local.custom_data).unwrap_or_default();
-    let remote_ts = parse_tombstones(&remote.custom_data).unwrap_or_default();
-    let unioned_ts = union_history_tombstones(&local_ts, &remote_ts);
+    // A list that doesn't parse reads as empty here and doesn't fail
+    // the merge; the merged entry then keeps local's list as it was
+    // (see `BothSlots::parsed`).
+    let tombstones: BothSlots<Vec<HistoryTombstone>> = read_both_slots(
+        &local.custom_data,
+        &remote.custom_data,
+        TOMBSTONE_CUSTOM_DATA_KEY,
+    );
+    let unioned_ts = union_history_tombstones(&tombstones.local, &tombstones.remote);
     let ts_set = tombstone_set(&unioned_ts);
     let mut combined = merge_histories(
         Lineage {
@@ -535,8 +541,14 @@ pub(super) fn build_merged_entry(
     // next sync. Without this, the merged side would carry only its
     // own pre-merge tombstones and the other side's would have to
     // arrive (and need re-merging) on every subsequent sync round.
-    // Apply path is pure → no wall-clock stamp.
-    write_tombstones_to_custom_data(&mut merged.custom_data, &unioned_ts, None);
+    settle_slot(
+        &mut merged.custom_data,
+        &local.custom_data,
+        TOMBSTONE_CUSTOM_DATA_KEY,
+        tombstones.parsed,
+        &unioned_ts,
+        unioned_ts.is_empty(),
+    );
     merged
 }
 
@@ -578,16 +590,19 @@ pub(super) fn union_history_tombstones_across_entries(
         let Some(&remote_entry) = remote_entries.get(&entry.id) else {
             continue;
         };
-        let local_ts = crate::tombstone::parse_tombstones(&entry.custom_data).unwrap_or_default();
-        let remote_ts =
-            crate::tombstone::parse_tombstones(&remote_entry.custom_data).unwrap_or_default();
+        let tombstones: BothSlots<Vec<HistoryTombstone>> = read_both_slots(
+            &entry.custom_data,
+            &remote_entry.custom_data,
+            TOMBSTONE_CUSTOM_DATA_KEY,
+        );
         // Skip the rewrite work entirely when neither side has any
         // tombstones — the overwhelmingly common case. Bare scan
         // cost only.
-        if local_ts.is_empty() && remote_ts.is_empty() {
+        if tombstones.local.is_empty() && tombstones.remote.is_empty() {
             continue;
         }
-        let unioned = crate::tombstone::union_history_tombstones(&local_ts, &remote_ts);
+        let unioned =
+            crate::tombstone::union_history_tombstones(&tombstones.local, &tombstones.remote);
         let ts_set = crate::tombstone::tombstone_set(&unioned);
         // Filter local's history against the unioned set. Records
         // tombstoned on either side drop here. A content-hash mismatch
@@ -600,9 +615,17 @@ pub(super) fn union_history_tombstones_across_entries(
             !ts_set.contains(&(mtime, hash))
         });
         // Write unioned tombstones back so downstream bucket logic
-        // and future syncs see the merged set on local. `None` for
-        // last_modified — apply path is pure.
-        crate::tombstone::write_tombstones_to_custom_data(&mut entry.custom_data, &unioned, None);
+        // and future syncs see the merged set on local, unless a list
+        // didn't parse: then local's stays as it was (see
+        // `BothSlots::parsed`). `None` for last_modified — apply path
+        // is pure.
+        if tombstones.parsed {
+            crate::tombstone::write_tombstones_to_custom_data(
+                &mut entry.custom_data,
+                &unioned,
+                None,
+            );
+        }
     }
 }
 
@@ -628,14 +651,16 @@ pub(super) fn union_attachment_tombstones_across_entries(
         let Some(&remote_entry) = remote_entries.get(&entry.id) else {
             continue;
         };
-        let local_ts =
-            crate::tombstone::parse_attachment_tombstones(&entry.custom_data).unwrap_or_default();
-        let remote_ts = crate::tombstone::parse_attachment_tombstones(&remote_entry.custom_data)
-            .unwrap_or_default();
-        if local_ts.is_empty() && remote_ts.is_empty() {
+        let tombstones: BothSlots<Vec<AttachmentTombstone>> = read_both_slots(
+            &entry.custom_data,
+            &remote_entry.custom_data,
+            ATTACHMENT_TOMBSTONE_CUSTOM_DATA_KEY,
+        );
+        if tombstones.local.is_empty() && tombstones.remote.is_empty() {
             continue;
         }
-        let unioned = crate::tombstone::union_attachment_tombstones(&local_ts, &remote_ts);
+        let unioned =
+            crate::tombstone::union_attachment_tombstones(&tombstones.local, &tombstones.remote);
         let ts_set = crate::tombstone::attachment_tombstone_set(&unioned);
         let local_mtime = entry.times.last_modification_time;
         entry.attachments.retain(|att| {
@@ -662,11 +687,15 @@ pub(super) fn union_attachment_tombstones_across_entries(
                 None => false,
             }
         });
-        crate::tombstone::write_attachment_tombstones_to_custom_data(
-            &mut entry.custom_data,
-            &unioned,
-            None,
-        );
+        // A list that didn't parse leaves local's as it was (see
+        // `BothSlots::parsed`).
+        if tombstones.parsed {
+            crate::tombstone::write_attachment_tombstones_to_custom_data(
+                &mut entry.custom_data,
+                &unioned,
+                None,
+            );
+        }
     }
 }
 
@@ -694,21 +723,31 @@ pub(super) fn union_tag_states_across_entries(local_root: &mut Group, remote: &V
         let Some(&remote_entry) = remote_entries.get(&entry.id) else {
             continue;
         };
-        let local_state = crate::tombstone::parse_tag_state(&entry.custom_data).unwrap_or_default();
-        let remote_state =
-            crate::tombstone::parse_tag_state(&remote_entry.custom_data).unwrap_or_default();
+        let states: BothSlots<TagState> = read_both_slots(
+            &entry.custom_data,
+            &remote_entry.custom_data,
+            TAG_STATE_CUSTOM_DATA_KEY,
+        );
         // Skip the rewrite when neither side has tag-state — the
         // common case. Bare scan cost.
-        if local_state.is_empty() && remote_state.is_empty() {
+        if states.local.is_empty() && states.remote.is_empty() {
             continue;
         }
-        let unioned = crate::tombstone::union_tag_states(&local_state, &remote_state);
+        let unioned = crate::tombstone::union_tag_states(&states.local, &states.remote);
         let local_mtime = entry.times.last_modification_time;
         entry.tags.retain(|tag| match unioned.remove.get(tag) {
             None => true,
             Some(rm) => strictly_after(local_mtime, rm.at),
         });
-        crate::tombstone::write_tag_state_to_custom_data(&mut entry.custom_data, &unioned, None);
+        // A state that didn't parse leaves local's as it was (see
+        // `BothSlots::parsed`).
+        if states.parsed {
+            crate::tombstone::write_tag_state_to_custom_data(
+                &mut entry.custom_data,
+                &unioned,
+                None,
+            );
+        }
     }
 }
 
