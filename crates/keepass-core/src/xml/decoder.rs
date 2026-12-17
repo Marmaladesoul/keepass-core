@@ -37,6 +37,7 @@ use quick_xml::events::{BytesStart, Event};
 use uuid::Uuid;
 
 use super::reader::XmlError;
+use super::{NoCharacter, RawText};
 use crate::crypto::{CompressionError, InnerStreamCipher};
 use crate::model::{
     Attachment, AutoType, AutoTypeAssociation, Binary, CustomDataItem, CustomField, CustomIcon,
@@ -127,6 +128,12 @@ pub fn decode_vault(xml: &[u8]) -> Result<Vault, XmlError> {
 ///   versions of an entry hold different sets of colliding keys, one
 ///   written key can take a different number in the live entry than in
 ///   a snapshot.
+///
+/// A character reference that names no character, a lone UTF-16
+/// surrogate or a number past U+10FFFF, is read the same way: dropped
+/// from a value, U+FFFD in a key. A surrogate pair written as two
+/// references (a high one directly followed by a low one) reads as the
+/// character it encodes.
 ///
 /// The encoder writes a replaced key as it now reads, so a decoded vault
 /// saves; it refuses a key that isn't already KDBX text (see
@@ -1012,12 +1019,13 @@ fn assign_well_known_field(entry: &mut Entry, key: &str, value: String, protecte
 /// as a character reference such as `&#xB;`. Both steps are
 /// [`retain_kdbx_text`], so the model holds what a save and reopen would.
 /// A protected value's text is base64, so this never touches its
-/// plaintext.
+/// plaintext. A character reference that names no character (see
+/// [`NoCharacter`]) is dropped too.
 fn read_text<R: std::io::BufRead>(
     reader: &mut Reader<R>,
     buf: &mut Vec<u8>,
 ) -> Result<String, XmlError> {
-    let mut text = read_raw_text(reader, buf)?;
+    let (mut text, _) = read_raw_text(reader, buf, NoCharacter::Drop)?;
     retain_kdbx_text(&mut text);
     Ok(text)
 }
@@ -1037,14 +1045,16 @@ struct ReadKey {
 /// than drop it. Dropping could turn `Password&#x1;` into `Password` and
 /// let its value replace the entry's password, or merge two keys into
 /// one; a replaced key holds U+FFFD, so it is never a standard field
-/// name. Line breaks are still normalised. Two keys can still be equal
-/// once replaced: see [`make_replaced_keys_unique`].
+/// name. A character reference that names no character (see
+/// [`NoCharacter`]) reads as U+FFFD too. Line breaks are still
+/// normalised. Two keys can still be equal once replaced: see
+/// [`make_replaced_keys_unique`].
 fn read_key<R: std::io::BufRead>(
     reader: &mut Reader<R>,
     buf: &mut Vec<u8>,
 ) -> Result<ReadKey, XmlError> {
-    let written = read_raw_text(reader, buf)?;
-    if written.chars().all(is_kdbx_text_char) {
+    let (written, named_no_character) = read_raw_text(reader, buf, NoCharacter::Replace)?;
+    if !named_no_character && written.chars().all(is_kdbx_text_char) {
         let mut key = written;
         retain_kdbx_text(&mut key);
         return Ok(ReadKey { key, written: None });
@@ -1103,12 +1113,15 @@ fn make_replaced_keys_unique<T>(
 }
 
 /// Collect an element's text, entity and character references resolved,
-/// leaving the reader past its close tag. No normalisation.
+/// leaving the reader past its close tag. No normalisation. Returns the
+/// text, and whether a character reference in it named no character
+/// (written as `no_character` says).
 fn read_raw_text<R: std::io::BufRead>(
     reader: &mut Reader<R>,
     buf: &mut Vec<u8>,
-) -> Result<String, XmlError> {
-    let mut collected = String::new();
+    no_character: NoCharacter,
+) -> Result<(String, bool), XmlError> {
+    let mut collected = RawText::new(no_character);
     let mut depth: i32 = 0;
     loop {
         match reader.read_event_into(buf) {
@@ -1116,7 +1129,7 @@ fn read_raw_text<R: std::io::BufRead>(
             Ok(Event::Start(_)) => depth += 1,
             Ok(Event::End(_)) => {
                 if depth == 0 {
-                    return Ok(collected);
+                    return Ok(collected.finish());
                 }
                 depth -= 1;
             }
@@ -1127,7 +1140,7 @@ fn read_raw_text<R: std::io::BufRead>(
                 collected.push_str(&decoded);
             }
             Ok(Event::GeneralRef(r)) => {
-                collected.push_str(&super::resolve_general_ref(r.as_ref())?);
+                collected.push_reference(super::resolve_general_ref(r.as_ref())?);
             }
             Ok(Event::CData(c)) => {
                 let s = std::str::from_utf8(&c).map_err(|e| XmlError::Malformed(e.to_string()))?;
@@ -2742,6 +2755,31 @@ mod tests {
 
     /// A replaced key is never a standard field name, so its value never
     /// lands in a standard field.
+    #[test]
+    fn a_surrogate_pair_written_as_two_references_reads_as_its_character() {
+        let entry = decode_entry(
+            "<String><Key>&#xD83D;&#xDE00;</Key><Value>a&#xD83D;&#xDE00;b</Value></String>",
+        );
+        assert_eq!(fields(&entry), pairs(&[("\u{1F600}", "a\u{1F600}b")]));
+    }
+
+    #[test]
+    fn a_reference_naming_no_character_is_dropped_from_a_value_and_replaced_in_a_key() {
+        // A lone high or low surrogate, a high one followed by text, and a
+        // number past U+10FFFF.
+        let entry = decode_entry(
+            "<String><Key>a&#xD83D;b&#xDE00;c&#xD83D;</Key><Value>a&#xD83D;b&#xDE00;c&#x110000;d</Value></String>\
+             <String><Key>&#x110000;</Key><Value>&#xDE00;&#xD83D;</Value></String>",
+        );
+        assert_eq!(
+            fields(&entry),
+            pairs(&[
+                (&format!("a{FFFD}b{FFFD}c{FFFD}"), "abcd"),
+                (&FFFD.to_string(), ""),
+            ])
+        );
+    }
+
     #[test]
     fn a_replaced_key_never_becomes_a_standard_field_name() {
         use std::fmt::Write as _;

@@ -85,30 +85,155 @@ pub(crate) const MAX_GROUP_DEPTH: u32 = 64;
 // `Event::GeneralRef(BytesRef)` between two `Event::Text` events. Every
 // text-collection loop has to handle the ref-arm itself.
 //
-// `resolve_general_ref` accepts the content between `&` and `;` and
-// returns the expanded text. Predefined XML entities (`amp`, `lt`, `gt`,
-// `quot`, `apos`) plus numeric character references (`#NN`, `#xNN`) are
-// supported. Unknown entity names are rejected as `Malformed` — KDBX
-// payloads come straight off our own encoder or another KeePass
-// implementation, so non-standard entities would be a real anomaly.
+// `resolve_general_ref` accepts the content between `&` and `;`.
+// Predefined XML entities (`amp`, `lt`, `gt`, `quot`, `apos`) plus
+// numeric character references (`#NN`, `#xNN`) are supported. Unknown
+// entity names are rejected as `Malformed` — KDBX payloads come straight
+// off our own encoder or another KeePass implementation, so
+// non-standard entities would be a real anomaly.
 
-pub(crate) fn resolve_general_ref(content: &[u8]) -> Result<String, XmlError> {
+/// A general reference, as [`resolve_general_ref`] reads it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Reference {
+    /// A predefined entity, or a character reference to a character.
+    Char(char),
+    /// A character reference to a UTF-16 surrogate code unit. XML allows
+    /// none, but a writer working in UTF-16 can split a character past
+    /// U+FFFF into two such references; the caller joins a high one
+    /// followed by a low one into that character.
+    Surrogate(u16),
+    /// A character reference to a number past U+10FFFF, which names no
+    /// character.
+    OutOfRange,
+}
+
+pub(crate) fn resolve_general_ref(content: &[u8]) -> Result<Reference, XmlError> {
     let s = std::str::from_utf8(content)
         .map_err(|e| XmlError::Malformed(format!("entity ref not UTF-8: {e}")))?;
     if let Some(rest) = s.strip_prefix('#') {
-        let cp = if let Some(hex) = rest.strip_prefix('x').or_else(|| rest.strip_prefix('X')) {
+        let parsed = if let Some(hex) = rest.strip_prefix('x').or_else(|| rest.strip_prefix('X')) {
             u32::from_str_radix(hex, 16)
         } else {
             rest.parse::<u32>()
-        }
-        .map_err(|e| XmlError::Malformed(format!("bad numeric character reference &{s};: {e}")))?;
-        let c = char::from_u32(cp)
-            .ok_or_else(|| XmlError::Malformed(format!("character ref &{s}; out of range")))?;
-        Ok(c.to_string())
+        };
+        let cp = match parsed {
+            Ok(cp) => cp,
+            Err(e) if *e.kind() == std::num::IntErrorKind::PosOverflow => {
+                return Ok(Reference::OutOfRange);
+            }
+            Err(e) => {
+                return Err(XmlError::Malformed(format!(
+                    "bad numeric character reference &{s};: {e}"
+                )));
+            }
+        };
+        Ok(match char::from_u32(cp) {
+            Some(c) => Reference::Char(c),
+            None => u16::try_from(cp).map_or(Reference::OutOfRange, Reference::Surrogate),
+        })
     } else {
         quick_xml::escape::resolve_predefined_entity(s)
-            .map(str::to_owned)
+            .and_then(|text| text.chars().next())
+            .map(Reference::Char)
             .ok_or_else(|| XmlError::Malformed(format!("unknown entity reference &{s};")))
+    }
+}
+
+/// What [`RawText`] puts where a character reference names no
+/// character: a UTF-16 surrogate that isn't half of a pair (a high one
+/// directly followed by a low one, which reads as the character they
+/// encode), or a number past U+10FFFF. XML allows neither, and refusing
+/// the whole file over one would lock the user out of every entry.
+#[derive(Clone, Copy)]
+pub(crate) enum NoCharacter {
+    /// Nothing, as in a value: the decoder drops every character a file
+    /// can't hold from a value, as KeePass does.
+    Drop,
+    /// U+FFFD, as in a key, which must never just lose a character (see
+    /// [`decode_vault_with_cipher`]).
+    Replace,
+}
+
+/// The UTF-16 code units that start a surrogate pair.
+const HIGH_SURROGATES: std::ops::Range<u16> = 0xD800..0xDC00;
+
+/// Element text being collected from text events and references.
+pub(crate) struct RawText {
+    text: String,
+    /// A high surrogate reference just read, waiting for the low one.
+    high_surrogate: Option<u16>,
+    no_character: NoCharacter,
+    /// Whether some reference named no character.
+    named_no_character: bool,
+}
+
+impl RawText {
+    pub(crate) fn new(no_character: NoCharacter) -> Self {
+        Self {
+            text: String::new(),
+            high_surrogate: None,
+            no_character,
+            named_no_character: false,
+        }
+    }
+
+    pub(crate) fn push_str(&mut self, s: &str) {
+        if !s.is_empty() {
+            self.end_surrogate_pair();
+            self.text.push_str(s);
+        }
+    }
+
+    pub(crate) fn push_reference(&mut self, reference: Reference) {
+        match reference {
+            Reference::Char(c) => {
+                self.end_surrogate_pair();
+                self.text.push(c);
+            }
+            Reference::Surrogate(unit) => {
+                let pending = self.high_surrogate.take();
+                if let Some(high) = pending
+                    && let Some(Ok(c)) = char::decode_utf16([high, unit]).next()
+                {
+                    self.text.push(c);
+                    return;
+                }
+                if pending.is_some() {
+                    // Not completed by `unit`: a lone high surrogate.
+                    self.push_no_character();
+                }
+                if HIGH_SURROGATES.contains(&unit) {
+                    self.high_surrogate = Some(unit);
+                } else {
+                    self.push_no_character();
+                }
+            }
+            Reference::OutOfRange => {
+                self.end_surrogate_pair();
+                self.push_no_character();
+            }
+        }
+    }
+
+    /// A high surrogate still waiting when anything but a low one
+    /// follows is a lone one.
+    fn end_surrogate_pair(&mut self) {
+        if self.high_surrogate.take().is_some() {
+            self.push_no_character();
+        }
+    }
+
+    fn push_no_character(&mut self) {
+        self.named_no_character = true;
+        if let NoCharacter::Replace = self.no_character {
+            self.text.push(char::REPLACEMENT_CHARACTER);
+        }
+    }
+
+    /// The text, and whether some reference in it named no character.
+    pub(crate) fn finish(mut self) -> (String, bool) {
+        self.end_surrogate_pair();
+        (self.text, self.named_no_character)
     }
 }
 
@@ -116,26 +241,30 @@ pub(crate) fn resolve_general_ref(content: &[u8]) -> Result<String, XmlError> {
 mod tests {
     use super::*;
 
+    fn resolved(content: &[u8]) -> Reference {
+        resolve_general_ref(content).unwrap()
+    }
+
     #[test]
     fn resolves_predefined_entities() {
-        assert_eq!(resolve_general_ref(b"amp").unwrap(), "&");
-        assert_eq!(resolve_general_ref(b"lt").unwrap(), "<");
-        assert_eq!(resolve_general_ref(b"gt").unwrap(), ">");
-        assert_eq!(resolve_general_ref(b"quot").unwrap(), "\"");
-        assert_eq!(resolve_general_ref(b"apos").unwrap(), "'");
+        assert_eq!(resolved(b"amp"), Reference::Char('&'));
+        assert_eq!(resolved(b"lt"), Reference::Char('<'));
+        assert_eq!(resolved(b"gt"), Reference::Char('>'));
+        assert_eq!(resolved(b"quot"), Reference::Char('"'));
+        assert_eq!(resolved(b"apos"), Reference::Char('\''));
     }
 
     #[test]
     fn resolves_decimal_character_refs() {
-        assert_eq!(resolve_general_ref(b"#65").unwrap(), "A");
-        assert_eq!(resolve_general_ref(b"#955").unwrap(), "λ");
+        assert_eq!(resolved(b"#65"), Reference::Char('A'));
+        assert_eq!(resolved(b"#955"), Reference::Char('λ'));
     }
 
     #[test]
     fn resolves_hex_character_refs() {
-        assert_eq!(resolve_general_ref(b"#x41").unwrap(), "A");
-        assert_eq!(resolve_general_ref(b"#X41").unwrap(), "A");
-        assert_eq!(resolve_general_ref(b"#x3BB").unwrap(), "λ");
+        assert_eq!(resolved(b"#x41"), Reference::Char('A'));
+        assert_eq!(resolved(b"#X41"), Reference::Char('A'));
+        assert_eq!(resolved(b"#x3BB"), Reference::Char('λ'));
     }
 
     #[test]
@@ -145,9 +274,19 @@ mod tests {
     }
 
     #[test]
-    fn rejects_oor_numeric_ref() {
+    fn surrogates_and_numbers_past_unicode_name_no_character() {
+        assert_eq!(resolved(b"#xD83D"), Reference::Surrogate(0xD83D));
+        assert_eq!(resolved(b"#56832"), Reference::Surrogate(0xDE00));
         // U+110000 is just past the Unicode range.
-        let err = resolve_general_ref(b"#x110000").unwrap_err();
-        assert!(matches!(err, XmlError::Malformed(ref s) if s.contains("out of range")));
+        assert_eq!(resolved(b"#x110000"), Reference::OutOfRange);
+        assert_eq!(resolved(b"#99999999999999999999"), Reference::OutOfRange);
+    }
+
+    #[test]
+    fn rejects_a_numeric_ref_that_is_not_a_number() {
+        assert!(matches!(
+            resolve_general_ref(b"#x12G"),
+            Err(XmlError::Malformed(ref s)) if s.contains("bad numeric")
+        ));
     }
 }
