@@ -6,9 +6,16 @@
 //! disambiguate two history records that share a `last_modification_time`
 //! — see [`crate::entry_merge`].
 //!
-//! Stability contract: reflexive within a single process run. Hash
-//! values are not stable across `keepass-merge` releases or across
-//! KeePass implementations; do not persist them.
+//! Stability contract: the hash is a persisted format. History
+//! tombstones ([`crate::HistoryTombstone`]) store it in the file and
+//! match records against it on every later merge, on every device and
+//! version that reads the file. So any change to what it covers or how
+//! the bytes are laid out silently stops every existing tombstone from
+//! matching, and the records they deleted come back. Such a change needs
+//! a new tombstone key suffix (the `.v1` in
+//! [`crate::TOMBSTONE_CUSTOM_DATA_KEY`]) and a reader for the old one;
+//! `pinned_known_answer` fails if the hash changes. The hash is this
+//! crate's own: other KeePass implementations don't compute it.
 //!
 //! Scope (slice B5 expanded; see `internal design notes`):
 //!
@@ -179,6 +186,8 @@ pub(crate) fn ct_lt(a: &[u8; 32], b: &[u8; 32]) -> bool {
 
 #[cfg(test)]
 mod tests {
+    use std::fmt::Write as _;
+
     use super::{ct_eq, ct_lt, entry_content_hash};
     use keepass_core::model::{Attachment, Binary, CustomField, Entry, EntryId};
     use uuid::Uuid;
@@ -189,6 +198,40 @@ mod tests {
 
     fn no_binaries() -> Vec<Binary> {
         Vec::new()
+    }
+
+    /// The hash of one entry touching every part it covers, pinned. The
+    /// hash is persisted in history tombstones, so it must never change
+    /// under the same tombstone key (see the module's stability contract).
+    #[test]
+    fn pinned_known_answer() {
+        let mut e = entry();
+        e.title = "Title".into();
+        e.username = "user".into();
+        e.password = "pass".into();
+        e.url = "https://example.com".into();
+        e.notes = "line 1\nline 2".into();
+        e.custom_fields = vec![
+            CustomField::new("Zed", "z", false),
+            CustomField::new("Alpha", "a", true),
+        ];
+        e.tags = vec!["work".into(), "bank".into()];
+        e.attachments = vec![Attachment::new("b.txt", 1), Attachment::new("a.txt", 0)];
+        let bins = vec![
+            Binary::new(b"first".to_vec(), false),
+            Binary::new(b"second".to_vec(), true),
+        ];
+        let hex = entry_content_hash(&e, &bins)
+            .iter()
+            .fold(String::new(), |mut hex, b| {
+                // Writing to a String can't fail.
+                let _ = write!(hex, "{b:02x}");
+                hex
+            });
+        assert_eq!(
+            hex,
+            "ffa46b890924e80cdc8c9bc5a26e17647f00309c2f22e7d0ba9c8b2eebbdce8c"
+        );
     }
 
     #[test]
