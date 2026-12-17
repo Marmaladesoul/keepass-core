@@ -26,7 +26,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::hash::entry_content_hash;
 use crate::or_set::{
-    OrSetMember, earliest_wins, read_custom_data_slot, union_by_key, write_custom_data_slot,
+    OrSetMember, TombstoneMember, earliest_wins, read_custom_data_slot, union_by_key,
+    write_custom_data_slot,
 };
 
 /// `<CustomData>` key under which the tombstone list lives on each entry.
@@ -169,6 +170,12 @@ impl OrSetMember for HistoryTombstone {
     }
     fn origin(&self) -> Option<[u8; 32]> {
         self.by
+    }
+}
+
+impl TombstoneMember for HistoryTombstone {
+    fn reason(&self) -> TombstoneReason {
+        self.reason
     }
 }
 
@@ -583,6 +590,12 @@ impl OrSetMember for TagRemoval {
     }
 }
 
+impl TombstoneMember for TagRemoval {
+    fn reason(&self) -> TombstoneReason {
+        self.reason
+    }
+}
+
 /// Union two tag-state objects: set union over `remove`, earliest `at`
 /// wins on per-key collision via the shared [`earliest_wins`] policy.
 ///
@@ -744,6 +757,12 @@ impl OrSetMember for AttachmentTombstone {
     }
 }
 
+impl TombstoneMember for AttachmentTombstone {
+    fn reason(&self) -> TombstoneReason {
+        self.reason
+    }
+}
+
 /// Union two attachment-tombstone lists by `(filename, hash)`, keeping
 /// the earlier-`at` record on collision via the shared [`earliest_wins`]
 /// policy, sorted by `(filename, hash)` for a stable JSON representation.
@@ -851,6 +870,35 @@ mod tests {
 
     fn ts(year: i32, month: u32, day: u32) -> DateTime<Utc> {
         Utc.with_ymd_and_hms(year, month, day, 0, 0, 0).unwrap()
+    }
+
+    #[test]
+    fn a_tie_keeps_a_specific_reason_over_other_in_either_order() {
+        let history = |reason| HistoryTombstone {
+            mtime: Some(ts(2026, 1, 15)),
+            hash: fixed_hash(1),
+            at: ts(2026, 5, 24),
+            by: None,
+            reason,
+        };
+        let attachment = |reason| {
+            AttachmentTombstone::new("f", fixed_hash(1), ts(2026, 5, 24)).with_reason(reason)
+        };
+        let tags = |reason| TagState {
+            remove: BTreeMap::from([(
+                "t".to_owned(),
+                TagRemoval::new(ts(2026, 5, 24)).with_reason(reason),
+            )]),
+        };
+        let (specific, other) = (TombstoneReason::QuotaTrim, TombstoneReason::Other);
+        for (a, b) in [(specific, other), (other, specific)] {
+            let h = union_history_tombstones(&[history(a)], &[history(b)]);
+            assert_eq!(h[0].reason, specific);
+            let at = union_attachment_tombstones(&[attachment(a)], &[attachment(b)]);
+            assert_eq!(at[0].reason, specific);
+            let t = union_tag_states(&tags(a), &tags(b));
+            assert_eq!(t.remove["t"].reason, specific);
+        }
     }
 
     #[test]

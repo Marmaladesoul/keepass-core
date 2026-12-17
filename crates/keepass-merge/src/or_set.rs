@@ -20,6 +20,8 @@ use keepass_core::model::CustomDataItem;
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 
+use crate::tombstone::TombstoneReason;
+
 /// Read a JSON payload from the `<CustomData>` slot named `key`. Returns
 /// `T::default()` when the slot is absent — the common case for
 /// entries/vaults that never exercised the surface.
@@ -170,15 +172,27 @@ pub(crate) trait OrSetMember {
     fn origin(&self) -> Option<[u8; 32]>;
 }
 
+/// A tombstone record: an [`OrSetMember`] that says why it was issued.
+pub(crate) trait TombstoneMember: OrSetMember {
+    /// Why the record was issued.
+    fn reason(&self) -> TombstoneReason;
+}
+
 /// Earliest-issued-wins collision policy (history / attachment / tag
 /// tombstones): the earlier deletion event is the canonical one, so
 /// deletion-time provenance reflects when the user intent first
 /// occurred; an exact tie is broken by the lexicographically smaller
-/// `origin`. Returns `true` when `candidate` should displace `incumbent`.
-pub(crate) fn earliest_wins<T: OrSetMember>(candidate: &T, incumbent: &T) -> bool {
-    candidate.issued_at() < incumbent.issued_at()
-        || (candidate.issued_at() == incumbent.issued_at()
-            && candidate.origin() < incumbent.origin())
+/// `origin`, and then by a specific reason over
+/// [`TombstoneReason::Other`]. The last is what a version that doesn't
+/// know a reason writes it back as, so one record held with the reason
+/// by one replica and as `Other` by another converges on the reason.
+/// Returns `true` when `candidate` should displace `incumbent`.
+pub(crate) fn earliest_wins<T: TombstoneMember>(candidate: &T, incumbent: &T) -> bool {
+    (candidate.issued_at(), candidate.origin()) < (incumbent.issued_at(), incumbent.origin())
+        || ((candidate.issued_at(), candidate.origin())
+            == (incumbent.issued_at(), incumbent.origin())
+            && incumbent.reason() == TombstoneReason::Other
+            && candidate.reason() != TombstoneReason::Other)
 }
 
 /// Latest-issued-wins collision policy (conflict resolutions): the most
