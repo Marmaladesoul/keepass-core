@@ -200,6 +200,14 @@ mod tests {
         Vec::new()
     }
 
+    fn hex(hash: &[u8; 32]) -> String {
+        hash.iter().fold(String::new(), |mut hex, b| {
+            // Writing to a String can't fail.
+            let _ = write!(hex, "{b:02x}");
+            hex
+        })
+    }
+
     /// The hash of one entry touching every part it covers, pinned. The
     /// hash is persisted in history tombstones, so it must never change
     /// under the same tombstone key (see the module's stability contract).
@@ -221,16 +229,38 @@ mod tests {
             Binary::new(b"first".to_vec(), false),
             Binary::new(b"second".to_vec(), true),
         ];
-        let hex = entry_content_hash(&e, &bins)
-            .iter()
-            .fold(String::new(), |mut hex, b| {
-                // Writing to a String can't fail.
-                let _ = write!(hex, "{b:02x}");
-                hex
-            });
+        let hex = hex(&entry_content_hash(&e, &bins));
         assert_eq!(
             hex,
             "ffa46b890924e80cdc8c9bc5a26e17647f00309c2f22e7d0ba9c8b2eebbdce8c"
+        );
+    }
+
+    /// The hash of an entry with the cases the hash settles by rule,
+    /// pinned: two attachments with one name (the first counts), an
+    /// attachment whose ref addresses no binary (skipped) and two custom
+    /// fields with one key (both count, in order).
+    #[test]
+    fn pinned_known_answer_for_repeated_names_and_a_missing_binary() {
+        let mut e = entry();
+        e.title = "Title".into();
+        e.custom_fields = vec![
+            CustomField::new("Key", "second", false),
+            CustomField::new("Key", "first", false),
+        ];
+        e.attachments = vec![
+            Attachment::new("a.txt", 0),
+            Attachment::new("a.txt", 1),
+            Attachment::new("missing.txt", 7),
+        ];
+        let bins = vec![
+            Binary::new(b"first".to_vec(), false),
+            Binary::new(b"second".to_vec(), false),
+        ];
+        let hex = hex(&entry_content_hash(&e, &bins));
+        assert_eq!(
+            hex,
+            "def5b35d3cdaa56e9b7d4ee667a9ea3a84286db05ab195717a19322d0016d795"
         );
     }
 
