@@ -116,21 +116,25 @@ pub fn decode_vault(xml: &[u8]) -> Result<Vault, XmlError> {
 ///   replaced with U+FFFD (`'\u{FFFD}'`). The read is lossy but visible:
 ///   the field still opens under a name that shows something was there,
 ///   and a replaced key never becomes a standard field name (`Title`,
-///   `UserName`, `Password`, `URL`, `Notes`) or takes the name of another
-///   key. (Keys the file wrote legally are kept as written, duplicates
-///   included.) If the
-///   replaced key equals another key in the same collection (the other
-///   fields of the same entry or history snapshot, or the other custom
-///   data items of the same owner), it gets the first of `" (2)"`,
-///   `" (3)"`, ... that no key in the collection has. Which replaced key
-///   keeps the bare name is deterministic: they take names in the order
-///   of the keys as written, so it doesn't depend on document order
-///   (except between keys written identically, which take names in
-///   document order). A key the file wrote legally always keeps its
-///   name. Each history snapshot is numbered on its own, so where
-///   versions of an entry hold different sets of colliding keys, one
-///   written key can take a different number in the live entry than in
-///   a snapshot.
+///   `UserName`, `Password`, `URL`, `Notes`).
+///
+/// Every key in a collection (the custom fields of one entry or history
+/// snapshot, the custom data items of one owner) and every attachment
+/// name on one entry or snapshot is read as unique. A file can hold two
+/// equal ones, written legally by another tool or equal once replaced,
+/// and readers that key by name would keep only one of them. A name the
+/// file wrote legally keeps it where it first occurs. Each later
+/// occurrence of it, in document order, and then each replaced key, in
+/// the order of the keys as written (then of document order, for keys
+/// written identically), takes the first of `" (2)"`, `" (3)"`, ... that
+/// no name in the collection has. So a replaced key never takes a legal
+/// key's name, and which replaced key keeps the bare name doesn't depend
+/// on document order. Two `<CustomData>` blocks on one owner are read as
+/// one collection. Each history snapshot is numbered on its own, so where
+/// versions of an entry hold different sets of equal names, one written
+/// name can take a different number in the live entry than in a
+/// snapshot. (A second `<String>` for a standard field replaces the
+/// first, as in KeePass.)
 ///
 /// A character reference that names no character, a lone UTF-16
 /// surrogate or a number past U+10FFFF, is read the same way: dropped
@@ -355,6 +359,9 @@ fn read_group<R: std::io::BufRead>(
         unknown_xml: Vec::new(),
     };
 
+    // Custom data items whose key had characters replaced: see
+    // `make_keys_unique`.
+    let mut replaced_data_keys = Vec::new();
     // Depth 0 = directly inside <Group>; we only act on depth-0 tags.
     let mut depth: i32 = 0;
 
@@ -415,7 +422,12 @@ fn read_group<R: std::io::BufRead>(
                             continue;
                         }
                         "CustomData" => {
-                            group.custom_data = read_custom_data(reader, buf)?;
+                            read_custom_data(
+                                reader,
+                                buf,
+                                &mut group.custom_data,
+                                &mut replaced_data_keys,
+                            )?;
                             continue;
                         }
                         "PreviousParentGroup" => {
@@ -481,6 +493,9 @@ fn read_group<R: std::io::BufRead>(
             }
             Ok(Event::End(_)) => {
                 if depth == 0 {
+                    make_keys_unique(&mut group.custom_data, replaced_data_keys, |item| {
+                        &mut item.key
+                    });
                     return Ok(group);
                 }
                 depth -= 1;
@@ -533,9 +548,10 @@ fn read_entry<R: std::io::BufRead>(
         unknown_xml: Vec::new(),
     };
 
-    // Custom fields whose key had characters replaced: see
-    // `make_replaced_keys_unique`.
+    // Custom fields and custom data items whose key had characters
+    // replaced: see `make_keys_unique`.
     let mut replaced_keys = Vec::new();
+    let mut replaced_data_keys = Vec::new();
     let mut depth: i32 = 0;
 
     loop {
@@ -608,7 +624,12 @@ fn read_entry<R: std::io::BufRead>(
                             continue;
                         }
                         "CustomData" => {
-                            entry.custom_data = read_custom_data(reader, buf)?;
+                            read_custom_data(
+                                reader,
+                                buf,
+                                &mut entry.custom_data,
+                                &mut replaced_data_keys,
+                            )?;
                             continue;
                         }
                         "QualityCheck" => {
@@ -674,9 +695,13 @@ fn read_entry<R: std::io::BufRead>(
             }
             Ok(Event::End(_)) => {
                 if depth == 0 {
-                    make_replaced_keys_unique(&mut entry.custom_fields, replaced_keys, |f| {
-                        &mut f.key
+                    make_keys_unique(&mut entry.custom_fields, replaced_keys, |f| &mut f.key);
+                    make_keys_unique(&mut entry.custom_data, replaced_data_keys, |item| {
+                        &mut item.key
                     });
+                    // An attachment's name is read as a value, so none is
+                    // replaced.
+                    make_keys_unique(&mut entry.attachments, Vec::new(), |a| &mut a.name);
                     return Ok(entry);
                 }
                 depth -= 1;
@@ -1051,7 +1076,7 @@ struct ReadKey {
 /// name. A character reference that names no character (see
 /// [`NoCharacter`]) reads as U+FFFD too. Line breaks are still
 /// normalised. Two keys can still be equal once replaced: see
-/// [`make_replaced_keys_unique`].
+/// [`make_keys_unique`].
 fn read_key<R: std::io::BufRead>(
     reader: &mut Reader<R>,
     buf: &mut Vec<u8>,
@@ -1079,37 +1104,40 @@ fn read_key<R: std::io::BufRead>(
     })
 }
 
-/// Give every key in `replaced` a name no other key in `items` has.
+/// Give every item in `items` a key no other item in it has.
 ///
 /// `replaced` lists the items (by index) whose key [`read_key`] replaced
 /// characters in, each with the key as the file wrote it. Every other
-/// item keeps its key. A replaced key that equals another key (one the
-/// file wrote that way, or another replaced one) gets the first free
-/// `" (2)"`, `" (3)"`, ... suffix, from [`UniqueNames`].
-///
-/// Deterministic: the replaced keys take names in the order of the keys
-/// as written (then of document order, for keys written identically),
-/// so which one keeps the bare name doesn't depend on where it sits in
-/// the file.
-fn make_replaced_keys_unique<T>(
+/// key was written legally, and keeps its name where it first occurs.
+/// Then each later occurrence of a legal key, in document order, and
+/// each replaced key, in the order of the keys as written (then of
+/// document order, for keys written identically), takes the first of
+/// `" (2)"`, `" (3)"`, ... that no key in `items` has, from
+/// [`UniqueNames`]. So the outcome doesn't depend on where a replaced
+/// key sits in the file, and a legal key never loses its name to one.
+fn make_keys_unique<T>(
     items: &mut [T],
     mut replaced: Vec<(usize, String)>,
     key: impl Fn(&mut T) -> &mut String,
 ) {
-    if replaced.is_empty() {
+    let replaced_indices: HashSet<usize> = replaced.iter().map(|(i, _)| *i).collect();
+    let mut first_written = HashSet::new();
+    let mut repeated = Vec::new();
+    for (index, item) in items.iter_mut().enumerate() {
+        if !replaced_indices.contains(&index) && !first_written.insert(key(item).clone()) {
+            repeated.push(index);
+        }
+    }
+    if repeated.is_empty() && replaced.is_empty() {
         return;
     }
-    let replaced_indices: HashSet<usize> = replaced.iter().map(|(i, _)| *i).collect();
-    let mut names = UniqueNames::new(
-        items
-            .iter_mut()
-            .enumerate()
-            .filter(|(i, _)| !replaced_indices.contains(i))
-            .map(|(_, item)| key(item).clone()),
-    );
+    let mut names = UniqueNames::new(first_written);
     // Stable, and `replaced` is in document order: ties keep it.
     replaced.sort_by(|(_, a), (_, b)| a.cmp(b));
-    for (index, _) in replaced {
+    for index in repeated
+        .into_iter()
+        .chain(replaced.into_iter().map(|(i, _)| i))
+    {
         let slot = key(&mut items[index]);
         *slot = names.claim(slot);
     }
@@ -1639,6 +1667,9 @@ fn read_meta<R: std::io::BufRead>(
     binaries: &mut Vec<Binary>,
 ) -> Result<Meta, XmlError> {
     let mut meta = Meta::default();
+    // Custom data items whose key had characters replaced: see
+    // `make_keys_unique`.
+    let mut replaced_data_keys = Vec::new();
     let mut depth: i32 = 0;
 
     loop {
@@ -1661,7 +1692,12 @@ fn read_meta<R: std::io::BufRead>(
                         continue;
                     }
                     if name == "CustomData" {
-                        meta.custom_data = read_custom_data(reader, buf)?;
+                        read_custom_data(
+                            reader,
+                            buf,
+                            &mut meta.custom_data,
+                            &mut replaced_data_keys,
+                        )?;
                         continue;
                     }
                     if name == "CustomIcons" {
@@ -1694,6 +1730,9 @@ fn read_meta<R: std::io::BufRead>(
             }
             Ok(Event::End(_)) => {
                 if depth == 0 {
+                    make_keys_unique(&mut meta.custom_data, replaced_data_keys, |item| {
+                        &mut item.key
+                    });
                     return Ok(meta);
                 }
                 depth -= 1;
@@ -1965,20 +2004,24 @@ fn read_one_custom_icon<R: std::io::BufRead>(
 }
 
 /// Read a `<CustomData>` block — a flat list of `<Item>` children, each
-/// with a `<Key>`, `<Value>`, and optional `<LastModificationTime>`.
+/// with a `<Key>`, `<Value>`, and optional `<LastModificationTime>` —
+/// appending its items to `items`, so a second block for the same owner
+/// adds to the first rather than replacing it.
 ///
 /// Items without both a Key and Value are silently dropped; partial
 /// items round-trip to nothing rather than an opaque error because
 /// KeePass doesn't specify what writers should do when they see such a
 /// record.
+///
+/// Each item whose key had characters replaced is listed in `replaced`
+/// (by index in `items`) for the owner to pass to [`make_keys_unique`]
+/// once all its blocks are read.
 fn read_custom_data<R: std::io::BufRead>(
     reader: &mut Reader<R>,
     buf: &mut Vec<u8>,
-) -> Result<Vec<CustomDataItem>, XmlError> {
-    let mut out = Vec::new();
-    // Items whose key had characters replaced: see
-    // `make_replaced_keys_unique`.
-    let mut replaced_keys = Vec::new();
+    items: &mut Vec<CustomDataItem>,
+    replaced: &mut Vec<(usize, String)>,
+) -> Result<(), XmlError> {
     let mut depth: i32 = 0;
     loop {
         match reader.read_event_into(buf) {
@@ -1988,9 +2031,9 @@ fn read_custom_data<R: std::io::BufRead>(
                 if depth == 0 && name == "Item" {
                     if let Some((item, written)) = read_custom_data_item(reader, buf)? {
                         if let Some(written) = written {
-                            replaced_keys.push((out.len(), written));
+                            replaced.push((items.len(), written));
                         }
-                        out.push(item);
+                        items.push(item);
                     }
                     continue;
                 }
@@ -1998,8 +2041,7 @@ fn read_custom_data<R: std::io::BufRead>(
             }
             Ok(Event::End(_)) => {
                 if depth == 0 {
-                    make_replaced_keys_unique(&mut out, replaced_keys, |item| &mut item.key);
-                    return Ok(out);
+                    return Ok(());
                 }
                 depth -= 1;
             }
@@ -3015,6 +3057,88 @@ mod tests {
     /// Custom data keys on the database, a group and an entry get the same
     /// replacement and numbering, each owner's items a collection of their
     /// own.
+    #[test]
+    fn equal_legal_keys_are_numbered_and_a_legal_numbered_name_keeps_its_name() {
+        let entry = decode_entry(
+            "<String><Key>A</Key><Value>first</Value></String>\
+             <String><Key>A</Key><Value>second</Value></String>\
+             <String><Key>A&#x1;</Key><Value>replaced</Value></String>\
+             <String><Key>A</Key><Value>third</Value></String>\
+             <String><Key>A (2)</Key><Value>legal</Value></String>",
+        );
+        assert_eq!(
+            fields(&entry),
+            pairs(&[
+                ("A", "first"),
+                ("A (3)", "second"),
+                ("A\u{FFFD}", "replaced"),
+                ("A (4)", "third"),
+                ("A (2)", "legal"),
+            ])
+        );
+    }
+
+    #[test]
+    fn equal_keys_in_a_history_snapshot_are_numbered_and_the_vault_saves_unchanged() {
+        let strings = "<String><Key>A</Key><Value>1</Value></String>\
+                       <String><Key>A</Key><Value>2</Value></String>";
+        let entry = decode_entry(&format!(
+            "{strings}<History><Entry><UUID>AAAAAAAAAAAAAAAAAAAAAQ==</UUID>{strings}</Entry></History>"
+        ));
+        let expected = pairs(&[("A", "1"), ("A (2)", "2")]);
+        assert_eq!(fields(&entry), expected);
+        assert_eq!(fields(&entry.history[0]), expected);
+
+        let vault = decode_vault(
+            doc_with_entry(&format!("<UUID>AAAAAAAAAAAAAAAAAAAAAQ==</UUID>{strings}")).as_bytes(),
+        )
+        .unwrap();
+        let reread = decode_vault(&crate::xml::encode_vault(&vault).unwrap()).unwrap();
+        assert_eq!(reread.root.entries, vault.root.entries);
+    }
+
+    #[test]
+    fn a_second_custom_data_block_adds_to_the_first_with_unique_keys() {
+        let block = |value: &str| {
+            format!(
+                "<CustomData><Item><Key>k</Key><Value>{value}</Value></Item>\
+                 <Item><Key>k&#x1;</Key><Value>{value}-replaced</Value></Item></CustomData>"
+            )
+        };
+        let data = format!("{}{}", block("one"), block("two"));
+        let xml = format!(
+            "<KeePassFile><Meta><Generator>G</Generator>{data}</Meta><Root><Group>\
+             <UUID>AAAAAAAAAAAAAAAAAAAAAA==</UUID><Name>R</Name>{data}\
+             <Entry><UUID>AAAAAAAAAAAAAAAAAAAAAQ==</UUID>{data}</Entry>\
+             </Group></Root></KeePassFile>"
+        );
+        let vault = decode_vault(xml.as_bytes()).expect("decode");
+        let expected = pairs(&[
+            ("k", "one"),
+            ("k\u{FFFD}", "one-replaced"),
+            ("k (2)", "two"),
+            ("k\u{FFFD} (2)", "two-replaced"),
+        ]);
+        assert_eq!(items(&vault.meta.custom_data), expected);
+        assert_eq!(items(&vault.root.custom_data), expected);
+        assert_eq!(items(&vault.root.entries[0].custom_data), expected);
+    }
+
+    #[test]
+    fn equal_attachment_names_on_one_entry_are_numbered() {
+        let entry = decode_entry(
+            "<Binary><Key>a.txt</Key><Value Ref=\"0\"/></Binary>\
+             <Binary><Key>a.txt</Key><Value Ref=\"1\"/></Binary>\
+             <Binary><Key>b.txt</Key><Value Ref=\"2\"/></Binary>",
+        );
+        let names: Vec<(&str, u32)> = entry
+            .attachments
+            .iter()
+            .map(|a| (a.name.as_str(), a.ref_id))
+            .collect();
+        assert_eq!(names, [("a.txt", 0), ("a.txt (2)", 1), ("b.txt", 2)]);
+    }
+
     #[test]
     fn custom_data_keys_are_replaced_and_numbered_per_owner() {
         let data = "<CustomData>\
