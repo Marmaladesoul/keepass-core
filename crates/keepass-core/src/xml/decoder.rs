@@ -1899,6 +1899,15 @@ fn read_custom_data_item<R: std::io::BufRead>(
                 }
                 depth += 1;
             }
+            // `<Value/>` is an empty value, as KeePassXC writes one (it
+            // clears a group's browser-integration restriction that
+            // way). Without this the item would be dropped as
+            // incomplete, and the next save would lose it for good.
+            Ok(Event::Empty(e)) if depth == 0 => {
+                if e.name().as_ref() == b"Value" {
+                    value = Some(String::new());
+                }
+            }
             Ok(Event::End(_)) => {
                 if depth == 0 {
                     return Ok(match (key, value) {
@@ -4780,6 +4789,21 @@ mod tests {
         assert_eq!(vault.meta.custom_data[1].key, "plugin.example.flag");
         assert_eq!(vault.meta.custom_data[1].value, "true");
         assert_eq!(vault.meta.custom_data[1].last_modified, None);
+    }
+
+    #[test]
+    fn a_self_closing_custom_data_value_reads_as_empty_and_round_trips() {
+        let group = r"<Group><UUID>AAAAAAAAAAAAAAAAAAAAAA==</UUID><Name>R</Name>
+            <CustomData><Item><Key>KPXC_BROWSER_HIDE_ENTRY</Key><Value/></Item></CustomData>
+            </Group>";
+        let xml = format!("<KeePassFile><Meta/><Root>{group}</Root></KeePassFile>");
+        let vault = decode_vault(xml.as_bytes()).unwrap();
+        assert_eq!(
+            items(&vault.root.custom_data),
+            pairs(&[("KPXC_BROWSER_HIDE_ENTRY", "")])
+        );
+        let reread = decode_vault(&crate::xml::encode_vault(&vault).unwrap()).unwrap();
+        assert_eq!(reread.root.custom_data, vault.root.custom_data);
     }
 
     #[test]
