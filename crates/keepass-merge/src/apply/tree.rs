@@ -35,20 +35,22 @@ pub(super) fn apply_group_tree(local: &mut Vault, remote: &Vault) {
     // from the merged tree once the entry passes have run, by
     // [`materialize_group_tombstones`].
 
-    // Pass 3: reparent groups whose parent differs between sides and
-    // whose remote `location_changed` is strictly newer. Spec §2.2
-    // arbitrates concurrent group-moves via LWW on `location_changed`
-    // — the kdbx-native "when was this last reparented" signal.
-    // Must run BEFORE `add_remote_only_groups` so the move target
-    // exists locally (or fails the safety check) before any new
-    // remote-side group is inserted.
-    apply_concurrent_group_moves(local, remote);
-
-    // Pass 4: add any remote group not present locally, even one local
+    // Pass 3: add any remote group not present locally, even one local
     // tombstoned: [`materialize_group_tombstones`] drops it again unless
     // content survives under it. Insert under the resolved parent
     // (matches remote's path) or under local's root as fallback.
     add_remote_only_groups(local, remote);
+
+    // Pass 4: reparent groups whose parent differs between sides and
+    // whose remote `location_changed` is strictly newer. Spec §2.2
+    // arbitrates concurrent group-moves via LWW on `location_changed`
+    // — the kdbx-native "when was this last reparented" signal.
+    // Must run AFTER `add_remote_only_groups`: a group moved into a
+    // group only remote has needs that group present locally to land
+    // in it. Run first, the move found no target, left the group at the
+    // root, and the timestamp reconcile then stopped a later merge from
+    // retrying it, so the two replicas never agreed.
+    apply_concurrent_group_moves(local, remote);
 
     // Pass 5: reparent entries whose owning group differs between
     // sides. Spec §2.3 arbitrates concurrent entry moves by LWW; we
@@ -145,6 +147,15 @@ pub(super) fn apply_concurrent_entry_moves(local: &mut Vault, remote: &Vault) {
 /// the relocation would create a cycle and the move is skipped, with
 /// the locally-recorded position retained).
 ///
+/// Whether a move is safe can depend on another move: a group moved
+/// under a group that is, until its own move, still beneath it. So the
+/// pass repeats until a round makes no move, taking the moves in UUID
+/// order each round so every replica applies them in the same order.
+/// It ends: a move puts a group under its remote parent and nothing
+/// moves it away again, so each round but the last settles one more
+/// group. A move that stays unsafe once every other has been made (two
+/// groups each moved under the other on different sides) is skipped.
+///
 /// Spec §6 prose templates the activity-log entry; emission is audit
 /// item 10 / future slice.
 pub(super) fn apply_concurrent_group_moves(local: &mut Vault, remote: &Vault) {
@@ -153,11 +164,6 @@ pub(super) fn apply_concurrent_group_moves(local: &mut Vault, remote: &Vault) {
     // only child→parent edges (root has no parent), matching the old
     // `collect_parents`.
     let remote_parents: HashMap<GroupId, GroupId> = remote
-        .root
-        .iter_groups_with_parent()
-        .filter_map(|(g, p)| p.map(|pid| (g.id, pid)))
-        .collect();
-    let local_parents: HashMap<GroupId, GroupId> = local
         .root
         .iter_groups_with_parent()
         .filter_map(|(g, p)| p.map(|pid| (g.id, pid)))
@@ -173,48 +179,61 @@ pub(super) fn apply_concurrent_group_moves(local: &mut Vault, remote: &Vault) {
         .map(|g| (g.id, g.times.location_changed))
         .collect();
 
-    // Build the move list before mutating; mutating local mid-iteration
-    // would invalidate the parent map.
-    let mut moves: Vec<(GroupId, GroupId)> = Vec::new();
-    for (id, remote_parent) in &remote_parents {
-        let Some(local_parent) = local_parents.get(id) else {
-            // Group not on local at all — handled by
-            // `add_remote_only_groups` in the next pass.
-            continue;
-        };
-        if remote_parent == local_parent {
-            continue;
+    loop {
+        let local_parents: HashMap<GroupId, GroupId> = local
+            .root
+            .iter_groups_with_parent()
+            .filter_map(|(g, p)| p.map(|pid| (g.id, pid)))
+            .collect();
+        // Build the move list before mutating; mutating local
+        // mid-iteration would invalidate the parent map.
+        let mut moves: Vec<(GroupId, GroupId)> = Vec::new();
+        for (id, remote_parent) in &remote_parents {
+            let Some(local_parent) = local_parents.get(id) else {
+                // Defensive: `add_remote_only_groups` has added every
+                // remote group.
+                continue;
+            };
+            if remote_parent == local_parent {
+                continue;
+            }
+            let r_loc = remote_loc.get(id).copied().flatten();
+            let l_loc = local_loc.get(id).copied().flatten();
+            if later_wins(l_loc, r_loc) {
+                moves.push((*id, *remote_parent));
+            }
         }
-        let r_loc = remote_loc.get(id).copied().flatten();
-        let l_loc = local_loc.get(id).copied().flatten();
-        if later_wins(l_loc, r_loc) {
-            moves.push((*id, *remote_parent));
-        }
-    }
+        moves.sort_unstable_by_key(|(id, _)| id.0);
 
-    for (id, new_parent_id) in moves {
-        if !is_safe_reparent(&local.root, id, new_parent_id) {
-            continue;
+        let mut any_moved = false;
+        for (id, new_parent_id) in moves {
+            if !is_safe_reparent(&local.root, id, new_parent_id) {
+                continue;
+            }
+            let local_parent = local_parents.get(&id).copied();
+            let Some((detached, _)) = local.root.detach_group(id) else {
+                continue;
+            };
+            any_moved = true;
+            let name = detached.name.clone();
+            // `add_remote_only_groups` has put every remote group in
+            // place, so the new parent is present; restore at the root
+            // regardless rather than lose the group if it isn't.
+            match local.root.group_mut(new_parent_id) {
+                Some(parent) => parent.groups.push(detached),
+                None => local.root.groups.push(detached),
+            }
+            if let Some(local_parent) = local_parent {
+                crate::events::emit(&crate::MergeEvent::GroupConcurrentMove {
+                    group: id,
+                    name,
+                    local_parent,
+                    remote_parent: new_parent_id,
+                });
+            }
         }
-        let local_parent = local_parents.get(&id).copied();
-        let Some((detached, _)) = local.root.detach_group(id) else {
-            continue;
-        };
-        let name = detached.name.clone();
-        // Find new parent and insert. If the new parent isn't present
-        // locally either (e.g. concurrent restructure on both sides),
-        // restore at the root so the group isn't lost.
-        match local.root.group_mut(new_parent_id) {
-            Some(parent) => parent.groups.push(detached),
-            None => local.root.groups.push(detached),
-        }
-        if let Some(local_parent) = local_parent {
-            crate::events::emit(&crate::MergeEvent::GroupConcurrentMove {
-                group: id,
-                name,
-                local_parent,
-                remote_parent: new_parent_id,
-            });
+        if !any_moved {
+            return;
         }
     }
 }
@@ -273,8 +292,11 @@ pub(super) fn take_later_group_metadata(local: &mut Group, remote: &Group) {
 /// Judging the group by its own modification time alone, before the
 /// entries were placed, dropped entries created or edited under it after
 /// the delete together with the group, with no tombstone for them.
-/// Deciding from the merged tree is a pure function of the converged
-/// state, so both replicas reach the same verdict. The group's edit time
+/// Deciding from the merged tree makes the verdict a pure function of
+/// that tree, so replicas holding the same merged tree reach the same
+/// verdict. They hold the same tree unless two groups were each moved
+/// under the other on different sides, a pair of moves
+/// [`apply_concurrent_group_moves`] can't both make. The group's edit time
 /// is the later of the two sides' (`remote_root` supplies remote's), since
 /// group times are only reconciled after `apply_merge` returns.
 pub(super) fn materialize_group_tombstones(
