@@ -145,10 +145,12 @@ pub(super) fn apply_concurrent_entry_moves(local: &mut Vault, remote: &Vault) {
 /// For each group present on both sides with `remote_parent !=
 /// local_parent` and `remote.location_changed > local.location_changed`,
 /// detach the group from its local parent and re-attach it under the
-/// remote-side parent — provided the move is structurally safe (the
-/// new parent isn't the group itself or a descendant of it; otherwise
-/// the relocation would create a cycle and the move is skipped, with
-/// the locally-recorded position retained).
+/// remote-side parent — provided the move is structurally safe: the new
+/// parent is in local, and isn't the group itself or a descendant of it
+/// (that relocation would create a cycle). An unsafe move is skipped,
+/// with the locally-recorded position retained. A parent missing from
+/// local is the remote root when the two vaults' roots differ: a group
+/// directly under remote's root stays where local has it.
 ///
 /// Whether a move is safe can depend on another move: a group moved
 /// under a group that is, until its own move, still beneath it. So the
@@ -156,8 +158,13 @@ pub(super) fn apply_concurrent_entry_moves(local: &mut Vault, remote: &Vault) {
 /// order each round so every replica applies them in the same order.
 /// It ends: a move puts a group under its remote parent and nothing
 /// moves it away again, so each round but the last settles one more
-/// group. A move that stays unsafe once every other has been made (two
-/// groups each moved under the other on different sides) is skipped.
+/// group, and there are at most as many rounds as groups plus one. As a
+/// backstop against a future change breaking that, the pass stops after
+/// that many rounds (asserting in debug builds), leaving any move not
+/// yet made at its local position, as for an unsafe move. A move that
+/// stays unsafe once every other has been made is skipped: a cycle of
+/// moves across the two sides, such as two groups each moved under the
+/// other on different sides.
 ///
 /// Spec §6 prose templates the activity-log entry; emission is audit
 /// item 10 / future slice.
@@ -182,7 +189,9 @@ pub(super) fn apply_concurrent_group_moves(local: &mut Vault, remote: &Vault) {
         .map(|g| (g.id, g.times.location_changed))
         .collect();
 
-    loop {
+    // Each round but the last settles at least one group (see above).
+    let max_rounds = local_loc.len() + 1;
+    for _ in 0..max_rounds {
         let local_parents: HashMap<GroupId, GroupId> = local
             .root
             .iter_groups_with_parent()
@@ -219,13 +228,12 @@ pub(super) fn apply_concurrent_group_moves(local: &mut Vault, remote: &Vault) {
             };
             any_moved = true;
             let name = detached.name.clone();
-            // `add_remote_only_groups` has put every remote group in
-            // place, so the new parent is present; restore at the root
-            // regardless rather than lose the group if it isn't.
-            match local.root.group_mut(new_parent_id) {
-                Some(parent) => parent.groups.push(detached),
-                None => local.root.groups.push(detached),
-            }
+            local
+                .root
+                .group_mut(new_parent_id)
+                .expect("is_safe_reparent: the new parent is present and outside the moved group")
+                .groups
+                .push(detached);
             if let Some(local_parent) = local_parent {
                 crate::events::emit(&crate::MergeEvent::GroupConcurrentMove {
                     group: id,
@@ -239,13 +247,14 @@ pub(super) fn apply_concurrent_group_moves(local: &mut Vault, remote: &Vault) {
             return;
         }
     }
+    debug_assert!(false, "group moves still pending after {max_rounds} rounds");
 }
 
-/// `true` iff moving `subject` under `new_parent` preserves a tree
-/// (no cycle): the new parent is neither the subject itself nor any
-/// descendant of it.
+/// `true` iff `subject` can be moved under `new_parent` in `root`'s tree:
+/// both are in it, and the move preserves a tree (no cycle): the new
+/// parent is neither the subject itself nor any descendant of it.
 fn is_safe_reparent(root: &Group, subject: GroupId, new_parent: GroupId) -> bool {
-    if subject == new_parent {
+    if subject == new_parent || root.group(new_parent).is_none() {
         return false;
     }
     let Some(subject_group) = root.group(subject) else {
@@ -297,9 +306,12 @@ pub(super) fn take_later_group_metadata(local: &mut Group, remote: &Group) {
 /// the delete together with the group, with no tombstone for them.
 /// Deciding from the merged tree makes the verdict a pure function of
 /// that tree, so replicas holding the same merged tree reach the same
-/// verdict. They hold the same tree unless two groups were each moved
-/// under the other on different sides, a pair of moves
-/// [`apply_concurrent_group_moves`] can't both make. The group's edit time
+/// verdict. Replicas can still hold different trees where
+/// [`apply_concurrent_group_moves`] leaves a group where each side has
+/// it: a cycle of moves across the two sides (two or more groups each
+/// moved under the next), a group under different parents with equal or
+/// missing location-change times on both sides, or a group under the
+/// remote root when the two roots differ. The group's edit time
 /// is the later of the two sides' (`remote_root` supplies remote's), since
 /// group times are only reconciled after `apply_merge` returns.
 pub(super) fn materialize_group_tombstones(

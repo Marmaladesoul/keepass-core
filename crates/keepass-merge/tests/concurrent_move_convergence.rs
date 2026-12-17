@@ -324,7 +324,8 @@ fn a_group_moved_into_a_group_only_one_side_has_converges_both_ways() {
 fn group_moves_that_depend_on_each_other_are_all_made() {
     // Local nests G1 > G2 > ... > G6. Remote reversed the chain, G6 >
     // ... > G1. Most of the moves are unsafe until another has been
-    // made, so a single pass in any one order leaves some undone.
+    // made, so a single pass in UUID order, the order the merge takes
+    // them in, makes only G6's move.
     const CHAIN: u128 = 6;
     let id = |n: u128| GroupId(Uuid::from_u128(n));
     let t1 = ts(2026, 1, 1, 0, 1, 0);
@@ -354,6 +355,48 @@ fn group_moves_that_depend_on_each_other_are_all_made() {
                 vault.root.group_parent(id(n)),
                 Some(id(n + 1)),
                 "{name}: G{n}"
+            );
+        }
+    }
+}
+
+#[test]
+fn a_group_under_the_other_roots_root_stays_where_it_is() {
+    // The two vaults' root groups have different UUIDs, so remote's root
+    // isn't in local. A shared group remote moved later is under remote's
+    // root: the move has no parent to land in.
+    let shared = GroupId(Uuid::from_u128(0x10));
+    let other = GroupId(Uuid::from_u128(0x20));
+    let t1 = ts(2026, 1, 1, 0, 1, 0);
+    let t2 = ts(2026, 1, 1, 0, 2, 0);
+    for local_is_older in [true, false] {
+        let (local_loc, remote_loc) = if local_is_older { (t1, t2) } else { (t2, t1) };
+        let mut local = Vault::empty(GroupId(Uuid::from_u128(0xA)));
+        group_times(group_in(&mut local.root, 0x20, "Other"), t1);
+        let under = local.root.group_mut(other).unwrap();
+        group_times(group_in(under, 0x10, "Shared"), local_loc);
+        let mut remote = Vault::empty(GroupId(Uuid::from_u128(0xB)));
+        group_times(group_in(&mut remote.root, 0x20, "Other"), t1);
+        group_times(group_in(&mut remote.root, 0x10, "Shared"), remote_loc);
+
+        // Local merging remote: remote's parent is remote's root, which
+        // local hasn't got, so the group stays. Remote merging local:
+        // local's parent is a group remote has too, so the group moves
+        // there exactly when local moved it later.
+        let remote_after = if local_is_older {
+            remote.root.id
+        } else {
+            other
+        };
+        for (name, vault, from, after) in [
+            ("local", &mut local.clone(), &remote, other),
+            ("remote", &mut remote.clone(), &local, remote_after),
+        ] {
+            merge_into(vault, from);
+            assert_eq!(
+                vault.root.group_parent(shared),
+                Some(after),
+                "{name} (local older: {local_is_older})"
             );
         }
     }
