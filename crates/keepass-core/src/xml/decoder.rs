@@ -28,7 +28,7 @@
 //! constant-ish memory regardless of vault size.
 
 use std::borrow::Cow;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
 
 use base64::Engine as _;
@@ -37,6 +37,7 @@ use chrono::{DateTime, Utc};
 use quick_xml::Reader;
 use quick_xml::events::attributes::Attribute;
 use quick_xml::events::{BytesCData, BytesStart, BytesText, Event};
+use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
 use super::reader::XmlError;
@@ -136,6 +137,16 @@ pub fn decode_vault(xml: &[u8]) -> Result<Vault, XmlError> {
 /// snapshot. (A second `<String>` for a standard field replaces the
 /// first, as in KeePass.)
 ///
+/// Every live entry, and every group, is read with a UUID of its own. A
+/// file can hold two with one UUID (KeePass 2.x keeps both), which
+/// readers that key by UUID would merge into one. The first in tree
+/// order (a group's entries, then its subgroups, depth first) keeps the
+/// UUID; each later one is given a version 8 UUID taken from SHA-256 over
+/// a fixed label, the original UUID and how many times it has been met,
+/// so every reader of the file derives the same one. A repeat's history
+/// snapshots take its new UUID; entries and groups are counted
+/// separately.
+///
 /// A character reference that names no character, a lone UTF-16
 /// surrogate or a number past U+10FFFF, is read the same way: dropped
 /// from a value, U+FFFD in a key. A surrogate pair written as two
@@ -233,7 +244,8 @@ pub(crate) fn decode_vault_checking_meta<E: From<XmlError>>(
         buf.clear();
     }
 
-    let root = root.ok_or(XmlError::MissingElement("KeePassFile/Root/Group"))?;
+    let mut root = root.ok_or(XmlError::MissingElement("KeePassFile/Root/Group"))?;
+    give_repeated_ids_new_ids(&mut root);
     // KDBX3 populates `binaries` above via Meta/Binaries. KDBX4 leaves it
     // empty — the unlock pipeline replaces it with the inner-header
     // binaries after we return.
@@ -311,6 +323,116 @@ fn binaries_pool_len(xml: &[u8]) -> Result<usize, XmlError> {
             _ => {}
         }
     }
+}
+
+// ---------------------------------------------------------------------------
+// Repeated UUIDs
+// ---------------------------------------------------------------------------
+
+/// Hashed into the UUID [`give_repeated_ids_new_ids`] gives an entry. Part
+/// of the file format in effect: changing it would make two versions of
+/// this crate read the same file with different UUIDs.
+const REPEATED_ENTRY_ID_DOMAIN: &[u8] = b"keepass-core repeated entry UUID";
+
+/// As [`REPEATED_ENTRY_ID_DOMAIN`], for a group.
+const REPEATED_GROUP_ID_DOMAIN: &[u8] = b"keepass-core repeated group UUID";
+
+/// Give each entry whose UUID an earlier entry in the tree already has a
+/// new UUID, and the same for groups, so every entry and every group is
+/// read with a UUID of its own.
+///
+/// A file can hold two live entries with one UUID (KeePass 2.x keeps
+/// both). Readers that key entries by UUID, such as the protected-field
+/// side table or a database with the UUID as primary key, would merge
+/// them into one, one entry taking the other's password, or fail. The
+/// first in tree order (a group's entries, then its subgroups, depth
+/// first) keeps its UUID. Each later one gets a UUID derived from the
+/// original and how many times it has been met (see [`derived_id`]), so
+/// every device reading the same file gives it the same new UUID. Its
+/// history snapshots, which carry their entry's UUID, take the new one
+/// too. References elsewhere in the file (the recycle bin, a group's
+/// last top visible entry, a previous parent group) keep pointing at the
+/// first holder. Entries and groups are separate: an entry and a group
+/// may share a UUID.
+fn give_repeated_ids_new_ids(root: &mut Group) {
+    let mut entry_ids = RepeatedIds::new(REPEATED_ENTRY_ID_DOMAIN);
+    let mut group_ids = RepeatedIds::new(REPEATED_GROUP_ID_DOMAIN);
+    give_repeated_ids_new_ids_in(root, &mut entry_ids, &mut group_ids);
+}
+
+/// [`give_repeated_ids_new_ids`] for `group`'s subtree. Recursion is
+/// bounded by [`super::MAX_GROUP_DEPTH`], which the reader has enforced.
+fn give_repeated_ids_new_ids_in(
+    group: &mut Group,
+    entry_ids: &mut RepeatedIds,
+    group_ids: &mut RepeatedIds,
+) {
+    group.id.0 = group_ids.claim(group.id.0);
+    for entry in &mut group.entries {
+        let id = EntryId(entry_ids.claim(entry.id.0));
+        if id != entry.id {
+            entry.id = id;
+            for snapshot in &mut entry.history {
+                snapshot.id = id;
+            }
+        }
+    }
+    for child in &mut group.groups {
+        give_repeated_ids_new_ids_in(child, entry_ids, group_ids);
+    }
+}
+
+/// The UUIDs met so far in one namespace (entries or groups).
+struct RepeatedIds {
+    domain: &'static [u8],
+    taken: HashSet<Uuid>,
+    /// Per repeated UUID, the occurrence number to derive from next:
+    /// every lower one is taken. Keeps a file holding one UUID many times
+    /// linear.
+    next_occurrence: HashMap<Uuid, u64>,
+}
+
+impl RepeatedIds {
+    fn new(domain: &'static [u8]) -> Self {
+        Self {
+            domain,
+            taken: HashSet::new(),
+            next_occurrence: HashMap::new(),
+        }
+    }
+
+    /// `id` if not yet taken, else the first [`derived_id`] of it that
+    /// isn't; either way, now taken.
+    fn claim(&mut self, id: Uuid) -> Uuid {
+        if self.taken.insert(id) {
+            return id;
+        }
+        let occurrence = self.next_occurrence.entry(id).or_insert(1);
+        // Ends: finitely many UUIDs are taken.
+        loop {
+            let candidate = derived_id(self.domain, id, *occurrence);
+            *occurrence += 1;
+            if self.taken.insert(candidate) {
+                return candidate;
+            }
+        }
+    }
+}
+
+/// The UUID for occurrence `occurrence` (1 for the first repeat) of
+/// `id`: the first 16 bytes of SHA-256 over `domain`, `id`'s bytes and
+/// `occurrence` (8 bytes, little-endian), marked as an RFC 9562 version 8
+/// (custom) UUID. A pure function of its inputs, so every reader of a
+/// file derives the same one.
+fn derived_id(domain: &[u8], id: Uuid, occurrence: u64) -> Uuid {
+    let digest = Sha256::new()
+        .chain_update(domain)
+        .chain_update(id.as_bytes())
+        .chain_update(occurrence.to_le_bytes())
+        .finalize();
+    let mut bytes = [0u8; 16];
+    bytes.copy_from_slice(&digest[..16]);
+    uuid::Builder::from_custom_bytes(bytes).into_uuid()
 }
 
 // ---------------------------------------------------------------------------
@@ -2810,6 +2932,71 @@ mod tests {
         // A `<Binaries>` anywhere but in `<KeePassFile><Meta>` counts.
         let misplaced = doc("", &format!("R</Name>{pool}<Name>"));
         assert!(check_xml_size(misplaced.as_bytes(), limit).is_err());
+    }
+
+    #[test]
+    fn a_repeated_entry_or_group_uuid_is_replaced_by_one_derived_from_it() {
+        const SHARED: &str = "AAAAAAAAAAAAAAAAAAAAAQ==";
+        let shared = Uuid::from_u128(1);
+        let entry = |title: &str| {
+            format!(
+                "<Entry><UUID>{SHARED}</UUID><String><Key>Title</Key><Value>{title}</Value></String>\
+                 <History><Entry><UUID>{SHARED}</UUID></Entry></History></Entry>"
+            )
+        };
+        let group = |name: &str, body: &str| {
+            format!("<Group><UUID>{SHARED}</UUID><Name>{name}</Name>{body}</Group>")
+        };
+        let first_derived = derived_id(REPEATED_ENTRY_ID_DOMAIN, shared, 1);
+        // An entry the file wrote with the UUID a repeat would derive
+        // is itself a repeat.
+        let squatter = format!(
+            "<Entry><UUID>{}</UUID><String><Key>Title</Key><Value>squatter</Value></String></Entry>",
+            BASE64.encode(first_derived.as_bytes())
+        );
+        let xml = format!(
+            "<KeePassFile><Meta/><Root><Group><UUID>AAAAAAAAAAAAAAAAAAAAAA==</UUID><Name>R</Name>{}{}{}{}{}</Group></Root></KeePassFile>",
+            entry("first"),
+            entry("second"),
+            entry("third"),
+            group("g1", &squatter),
+            group("g2", ""),
+        );
+        let vault = decode_vault(xml.as_bytes()).unwrap();
+        let ids: Vec<(String, Uuid)> = vault
+            .root
+            .iter_entries()
+            .map(|e| (e.title.clone(), e.id.0))
+            .collect();
+        let second_derived = derived_id(REPEATED_ENTRY_ID_DOMAIN, shared, 2);
+        assert_eq!(
+            ids,
+            [
+                ("first".to_owned(), shared),
+                ("second".to_owned(), first_derived),
+                ("third".to_owned(), second_derived),
+                (
+                    "squatter".to_owned(),
+                    derived_id(REPEATED_ENTRY_ID_DOMAIN, first_derived, 1)
+                ),
+            ]
+        );
+        for entry in vault.root.iter_entries() {
+            assert!(entry.history.iter().all(|h| h.id == entry.id));
+        }
+        assert_eq!(first_derived.get_version(), Some(uuid::Version::Custom));
+        assert_eq!(first_derived.get_variant(), uuid::Variant::RFC4122);
+
+        let group_ids: Vec<Uuid> = vault.root.groups.iter().map(|g| g.id.0).collect();
+        assert_eq!(
+            group_ids,
+            [shared, derived_id(REPEATED_GROUP_ID_DOMAIN, shared, 1)]
+        );
+
+        // Every reader derives the same UUIDs, and a save keeps them.
+        assert_eq!(decode_vault(xml.as_bytes()).unwrap(), vault);
+        let reread = decode_vault(&crate::xml::encode_vault(&vault).unwrap()).unwrap();
+        assert_eq!(reread, vault);
     }
 
     #[test]
