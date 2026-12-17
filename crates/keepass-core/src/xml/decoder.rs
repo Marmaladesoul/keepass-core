@@ -143,7 +143,8 @@ pub fn decode_vault(xml: &[u8]) -> Result<Vault, XmlError> {
 /// order (a group's entries, then its subgroups, depth first) keeps the
 /// UUID; each later one is given a version 8 UUID taken from SHA-256 over
 /// a fixed label, the original UUID and how many times it has been met,
-/// so every reader of the file derives the same one. A repeat's history
+/// so every reader of the file derives the same one, skipping any UUID
+/// the file already gave another entry or group. A repeat's history
 /// snapshots take its new UUID; entries and groups are counted
 /// separately.
 ///
@@ -348,7 +349,9 @@ const REPEATED_GROUP_ID_DOMAIN: &[u8] = b"keepass-core repeated group UUID";
 /// first in tree order (a group's entries, then its subgroups, depth
 /// first) keeps its UUID. Each later one gets a UUID derived from the
 /// original and how many times it has been met (see [`derived_id`]), so
-/// every device reading the same file gives it the same new UUID. Its
+/// every device reading the same file gives it the same new UUID. A
+/// derived UUID that some entry (or group) in the file already holds is
+/// skipped, so no holder ever loses its UUID to a repeat. Its
 /// history snapshots, which carry their entry's UUID, take the new one
 /// too. References elsewhere in the file (the recycle bin, a group's
 /// last top visible entry, a previous parent group) keep pointing at the
@@ -357,7 +360,21 @@ const REPEATED_GROUP_ID_DOMAIN: &[u8] = b"keepass-core repeated group UUID";
 fn give_repeated_ids_new_ids(root: &mut Group) {
     let mut entry_ids = RepeatedIds::new(REPEATED_ENTRY_ID_DOMAIN);
     let mut group_ids = RepeatedIds::new(REPEATED_GROUP_ID_DOMAIN);
+    note_written_ids(root, &mut entry_ids, &mut group_ids);
     give_repeated_ids_new_ids_in(root, &mut entry_ids, &mut group_ids);
+}
+
+/// Note as taken every UUID `group`'s subtree wrote for a live entry or
+/// a group, before any repeat derives one. Recursion is bounded by
+/// [`super::MAX_GROUP_DEPTH`], which the reader has enforced.
+fn note_written_ids(group: &Group, entry_ids: &mut RepeatedIds, group_ids: &mut RepeatedIds) {
+    group_ids.taken.insert(group.id.0);
+    entry_ids
+        .taken
+        .extend(group.entries.iter().map(|entry| entry.id.0));
+    for child in &group.groups {
+        note_written_ids(child, entry_ids, group_ids);
+    }
 }
 
 /// [`give_repeated_ids_new_ids`] for `group`'s subtree. Recursion is
@@ -382,10 +399,13 @@ fn give_repeated_ids_new_ids_in(
     }
 }
 
-/// The UUIDs met so far in one namespace (entries or groups).
+/// The UUIDs of one namespace (entries or groups).
 struct RepeatedIds {
     domain: &'static [u8],
+    /// Every UUID the file wrote, and every UUID derived so far.
     taken: HashSet<Uuid>,
+    /// The UUIDs whose first holder has been met, and so kept it.
+    kept: HashSet<Uuid>,
     /// Per repeated UUID, the occurrence number to derive from next:
     /// every lower one is taken. Keeps a file holding one UUID many times
     /// linear.
@@ -397,14 +417,15 @@ impl RepeatedIds {
         Self {
             domain,
             taken: HashSet::new(),
+            kept: HashSet::new(),
             next_occurrence: HashMap::new(),
         }
     }
 
-    /// `id` if not yet taken, else the first [`derived_id`] of it that
-    /// isn't; either way, now taken.
+    /// `id` for its first holder, else the first [`derived_id`] of it
+    /// that isn't taken, now taken.
     fn claim(&mut self, id: Uuid) -> Uuid {
-        if self.taken.insert(id) {
+        if self.kept.insert(id) {
             return id;
         }
         let occurrence = self.next_occurrence.entry(id).or_insert(1);
@@ -2958,8 +2979,8 @@ mod tests {
             format!("<Group><UUID>{SHARED}</UUID><Name>{name}</Name>{body}</Group>")
         };
         let first_derived = derived_id(REPEATED_ENTRY_ID_DOMAIN, shared, 1);
-        // An entry the file wrote with the UUID a repeat would derive
-        // is itself a repeat.
+        // An entry the file wrote, later in tree order, with the UUID a
+        // repeat would derive first keeps it; the repeat skips it.
         let squatter = format!(
             "<Entry><UUID>{}</UUID><String><Key>Title</Key><Value>squatter</Value></String></Entry>",
             BASE64.encode(first_derived.as_bytes())
@@ -2978,17 +2999,19 @@ mod tests {
             .iter_entries()
             .map(|e| (e.title.clone(), e.id.0))
             .collect();
-        let second_derived = derived_id(REPEATED_ENTRY_ID_DOMAIN, shared, 2);
         assert_eq!(
             ids,
             [
                 ("first".to_owned(), shared),
-                ("second".to_owned(), first_derived),
-                ("third".to_owned(), second_derived),
                 (
-                    "squatter".to_owned(),
-                    derived_id(REPEATED_ENTRY_ID_DOMAIN, first_derived, 1)
+                    "second".to_owned(),
+                    derived_id(REPEATED_ENTRY_ID_DOMAIN, shared, 2)
                 ),
+                (
+                    "third".to_owned(),
+                    derived_id(REPEATED_ENTRY_ID_DOMAIN, shared, 3)
+                ),
+                ("squatter".to_owned(), first_derived),
             ]
         );
         for entry in vault.root.iter_entries() {
