@@ -48,7 +48,7 @@ use crate::model::{
     DeletedObject, Entry, EntryId, Group, GroupId, KDBX_TIMESTAMP_MIN_UNIX_SECS, MemoryProtection,
     Meta, Timestamps, UnknownElement, Vault, clamp_to_kdbx_range, is_kdbx_text_char,
     kdbx_timestamp_from_unix_secs, retain_kdbx_text,
-    types::{UniqueNames, parse_tags},
+    types::{NameKind, UniqueNames, parse_tags},
 };
 
 /// Seconds between `0001-01-01T00:00:00Z` (KeePass's epoch) and
@@ -128,9 +128,13 @@ pub fn decode_vault(xml: &[u8]) -> Result<Vault, XmlError> {
 /// occurrence of it, in document order, and then each replaced key, in
 /// the order of the keys as written (then of document order, for keys
 /// written identically), takes the first of `" (2)"`, `" (3)"`, ... that
-/// no name in the collection has. So a replaced key never takes a legal
-/// key's name, and which replaced key keeps the bare name doesn't depend
-/// on document order. Two `<CustomData>` blocks on one owner are read as
+/// no name in the collection has; for an attachment the number goes
+/// before the extension (`"a (2).txt"`), so the file keeps its type. So a
+/// replaced key never takes a legal key's name, and which replaced key
+/// keeps the bare name doesn't depend on document order. Equal names are
+/// first-wins here, the first keeping the name and a later one becoming
+/// `"k (2)"`, where KeePass and KeePassXC are last-wins: on reading,
+/// each keeps the last value under the name and drops the earlier ones. Two `<CustomData>` blocks on one owner are read as
 /// one collection. Each history snapshot is numbered on its own, so where
 /// versions of an entry hold different sets of equal names, one written
 /// name can take a different number in the live entry than in a
@@ -636,9 +640,12 @@ fn read_group<R: std::io::BufRead>(
             }
             Ok(Event::End(_)) => {
                 if depth == 0 {
-                    make_keys_unique(&mut group.custom_data, replaced_data_keys, |item| {
-                        &mut item.key
-                    });
+                    make_keys_unique(
+                        &mut group.custom_data,
+                        NameKind::Plain,
+                        replaced_data_keys,
+                        |item| &mut item.key,
+                    );
                     return Ok(group);
                 }
                 depth -= 1;
@@ -838,13 +845,26 @@ fn read_entry<R: std::io::BufRead>(
             }
             Ok(Event::End(_)) => {
                 if depth == 0 {
-                    make_keys_unique(&mut entry.custom_fields, replaced_keys, |f| &mut f.key);
-                    make_keys_unique(&mut entry.custom_data, replaced_data_keys, |item| {
-                        &mut item.key
-                    });
+                    make_keys_unique(
+                        &mut entry.custom_fields,
+                        NameKind::Plain,
+                        replaced_keys,
+                        |f| &mut f.key,
+                    );
+                    make_keys_unique(
+                        &mut entry.custom_data,
+                        NameKind::Plain,
+                        replaced_data_keys,
+                        |item| &mut item.key,
+                    );
                     // An attachment's name is read as a value, so none is
                     // replaced.
-                    make_keys_unique(&mut entry.attachments, Vec::new(), |a| &mut a.name);
+                    make_keys_unique(
+                        &mut entry.attachments,
+                        NameKind::FileName,
+                        Vec::new(),
+                        |a| &mut a.name,
+                    );
                     return Ok(entry);
                 }
                 depth -= 1;
@@ -1256,10 +1276,12 @@ fn read_key<R: std::io::BufRead>(
 /// each replaced key, in the order of the keys as written (then of
 /// document order, for keys written identically), takes the first of
 /// `" (2)"`, `" (3)"`, ... that no key in `items` has, from
-/// [`UniqueNames`]. So the outcome doesn't depend on where a replaced
+/// [`UniqueNames`] (before the extension, for `kind` file names). So the
+/// outcome doesn't depend on where a replaced
 /// key sits in the file, and a legal key never loses its name to one.
 fn make_keys_unique<T>(
     items: &mut [T],
+    kind: NameKind,
     mut replaced: Vec<(usize, String)>,
     key: impl Fn(&mut T) -> &mut String,
 ) {
@@ -1274,7 +1296,7 @@ fn make_keys_unique<T>(
     if repeated.is_empty() && replaced.is_empty() {
         return;
     }
-    let mut names = UniqueNames::new(first_written);
+    let mut names = UniqueNames::new(kind, first_written);
     // Stable, and `replaced` is in document order: ties keep it.
     replaced.sort_by(|(_, a), (_, b)| a.cmp(b));
     for index in repeated
@@ -1883,9 +1905,12 @@ fn read_meta<R: std::io::BufRead>(
             }
             Ok(Event::End(_)) => {
                 if depth == 0 {
-                    make_keys_unique(&mut meta.custom_data, replaced_data_keys, |item| {
-                        &mut item.key
-                    });
+                    make_keys_unique(
+                        &mut meta.custom_data,
+                        NameKind::Plain,
+                        replaced_data_keys,
+                        |item| &mut item.key,
+                    );
                     return Ok(meta);
                 }
                 depth -= 1;
@@ -3356,7 +3381,7 @@ mod tests {
             .iter()
             .map(|a| (a.name.as_str(), a.ref_id))
             .collect();
-        assert_eq!(names, [("a.txt", 0), ("a.txt (2)", 1), ("b.txt", 2)]);
+        assert_eq!(names, [("a.txt", 0), ("a (2).txt", 1), ("b.txt", 2)]);
     }
 
     #[test]

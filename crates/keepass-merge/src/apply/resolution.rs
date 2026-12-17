@@ -799,10 +799,7 @@ pub(super) fn pick_rename(
     if let Some(n) = override_name {
         return n.to_owned();
     }
-    let (stem, ext) = match original.rfind('.') {
-        Some(dot) if dot > 0 => (&original[..dot], &original[dot..]),
-        _ => (original, ""),
-    };
+    let (stem, ext) = keepass_core::model::split_file_extension(original);
     let mut candidate = format!("{stem} (remote){ext}");
     let mut counter: u32 = 2;
     while existing.iter().any(|a| a.name == candidate) {
