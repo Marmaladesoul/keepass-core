@@ -1508,6 +1508,12 @@ fn capture_unknown_empty(start: BytesStart<'_>) -> Result<UnknownElement, XmlErr
 
 /// `start` with each attribute value passed through [`legal_escaped`].
 ///
+/// Kept untouched when no value holds anything to leave out. Otherwise
+/// the tag is rebuilt, which writes every value between double quotes:
+/// a value the file wrote between single quotes may hold a raw `"`, so
+/// that is written as `&quot;` (and a raw `<`, which no attribute value
+/// may hold, as `&lt;`) or the saved file wouldn't open.
+///
 /// Attributes this can't parse are kept as written: an unknown element's
 /// attributes are opaque here, and refusing the file over one would be
 /// out of all proportion.
@@ -1532,9 +1538,12 @@ fn legal_start(start: BytesStart<'_>) -> BytesStart<'_> {
         let Ok(value) = std::str::from_utf8(&attr.value) else {
             return start;
         };
+        let value = legal_escaped(value)
+            .replace('"', "&quot;")
+            .replace('<', "&lt;");
         cleaned.push_attribute(Attribute {
             key: attr.key,
-            value: Cow::Owned(legal_escaped(value).into_owned().into_bytes()),
+            value: Cow::Owned(value.into_bytes()),
         });
     }
     cleaned
@@ -1593,7 +1602,8 @@ fn legal_escaped(escaped: &str) -> Cow<'_, str> {
         match resolved {
             Ok(super::Reference::Char(c)) if !is_kdbx_text_char(c) => {}
             Ok(super::Reference::OutOfRange) => {}
-            _ => out.push_str(reference),
+            // Kept as written, less any character XML forbids.
+            _ => out.push_str(&without_illegal_chars(reference)),
         }
     }
     if out == escaped {
@@ -3553,6 +3563,30 @@ mod tests {
         );
         let twice = decode_vault(&bytes).expect("re-decode");
         assert_eq!(twice.meta.unknown_xml, once.meta.unknown_xml);
+    }
+
+    #[test]
+    fn a_cleaned_attribute_holding_a_double_quote_saves_a_file_that_opens() {
+        let xml = "<KeePassFile><Meta><Generator>G</Generator>\
+            <Ext a='x\"&#x1;y' b='&bad\u{1};'/><Box c='p\"&#x2;q'>t</Box></Meta>\
+            <Root><Group><UUID>AAAAAAAAAAAAAAAAAAAAAA==</UUID><Name>R</Name></Group></Root></KeePassFile>";
+        let once = decode_vault(xml.as_bytes()).expect("the file opens");
+        let bytes = crate::xml::encoder::encode_vault(&once).expect("encode");
+        let twice = decode_vault(&bytes).expect("the saved file opens");
+        assert_eq!(twice.meta.unknown_xml, once.meta.unknown_xml);
+        let raw: Vec<String> = once
+            .meta
+            .unknown_xml
+            .iter()
+            .map(|u| String::from_utf8(u.raw_xml.clone()).expect("utf8"))
+            .collect();
+        assert_eq!(
+            raw,
+            [
+                "<Ext a=\"x&quot;y\" b=\"&bad;\"/>",
+                "<Box c=\"p&quot;q\">t</Box>",
+            ]
+        );
     }
 
     #[test]
