@@ -54,16 +54,23 @@ pub(crate) const MAX_KDBX3_BINARY_POOL_BYTES: usize = 1024 * 1024 * 1024;
 /// KDBX3 attachment pool (`<Meta><Binaries>`, held to
 /// [`MAX_KDBX3_BINARY_POOL_BYTES`] instead).
 ///
-/// The compressed KDBX payload is held to
-/// [`crate::crypto::compression::DEFAULT_LIMIT_BYTES`], but on KDBX4 that
-/// covers the attachments too, so it can't be lowered to bound the XML.
-/// And XML built from many tiny elements decodes to tens of times its
-/// own size in memory, so 256 MiB of it could ask for several gigabytes.
-/// A real vault's XML, attachments aside, takes about a kilobyte per
-/// version of an entry: 128 MiB holds more than 100,000 versions, a
-/// vault of over 10,000 entries each carrying KeePass's default ten
-/// history versions, while halving what a hostile document can demand.
-pub(crate) const MAX_XML_BYTES: usize = 128 * 1024 * 1024;
+/// Equal to the limit a KDBX payload, compressed or not, is held to once
+/// decrypted ([`crate::crypto::compression::DEFAULT_LIMIT_BYTES`]), so no
+/// XML read from a file that limit let through is refused here. That
+/// limit can't be lowered to bound the XML, because KDBX4 attachments
+/// count against it too. This one bounds XML handed straight to
+/// [`decode_vault`] or [`decode_vault_with_cipher`], which no payload
+/// limit has seen.
+///
+/// It is a size bound, not a cost bound. A real vault's XML is dominated
+/// by entry versions: KeePass copies the whole entry, notes and custom
+/// fields included, into each history item, so a version costs from a
+/// few hundred bytes to tens of kilobytes, and 256 MiB leaves room for
+/// any real vault. But XML built from many tiny elements decodes to tens
+/// of times its own size in memory, so a hostile document within the
+/// limit can still ask for several gigabytes; bounding that needs a
+/// budget on the number of elements decoded, which this limit is not.
+pub(crate) const MAX_XML_BYTES: usize = 256 * 1024 * 1024;
 
 /// The deepest `<Group>` nesting a document may hold, counting the root
 /// group as the first level.
