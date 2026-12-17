@@ -36,6 +36,20 @@ pub use reader::{XmlError, extract_generator, extract_text_at_path};
 /// decoder would refuse.
 pub(crate) const MAX_KDBX3_BINARY_POOL_ID: u32 = 0xFFFF;
 
+/// The most bytes the attachments in a KDBX3 `<Meta><Binaries>` pool may
+/// decode to, all together.
+///
+/// Each compressed pool entry is already held to
+/// [`crate::crypto::compression::DEFAULT_LIMIT_BYTES`] when inflated, but nothing
+/// bounded their sum: a few megabytes of XML holding many small,
+/// highly compressible entries could ask for gigabytes. The total is set
+/// well above that per-entry limit rather than at it: the whole KDBX3
+/// payload, attachments included, is itself held to that limit
+/// compressed, and attachments that compress well (text, documents) can
+/// legitimately inflate to several times their compressed size, so a
+/// total of 256 MiB could refuse a real attachment-heavy vault.
+pub(crate) const MAX_KDBX3_BINARY_POOL_BYTES: usize = 1024 * 1024 * 1024;
+
 /// The deepest `<Group>` nesting a document may hold, counting the root
 /// group as the first level.
 ///

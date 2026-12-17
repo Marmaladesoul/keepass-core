@@ -37,7 +37,7 @@ use quick_xml::events::{BytesStart, Event};
 use uuid::Uuid;
 
 use super::reader::XmlError;
-use crate::crypto::InnerStreamCipher;
+use crate::crypto::{CompressionError, InnerStreamCipher};
 use crate::model::{
     Attachment, AutoType, AutoTypeAssociation, Binary, CustomDataItem, CustomField, CustomIcon,
     DeletedObject, Entry, EntryId, Group, GroupId, KDBX_TIMESTAMP_MIN_UNIX_SECS, MemoryProtection,
@@ -1433,7 +1433,12 @@ fn read_meta<R: std::io::BufRead>(
                 let name = tag_name(&e)?;
                 if depth == 0 {
                     if name == "Binaries" {
-                        read_binaries_pool(reader, buf, binaries)?;
+                        read_binaries_pool(
+                            reader,
+                            buf,
+                            binaries,
+                            super::MAX_KDBX3_BINARY_POOL_BYTES,
+                        )?;
                         continue;
                     }
                     if name == "MemoryProtection" {
@@ -1911,11 +1916,22 @@ fn read_memory_protection<R: std::io::BufRead>(
 /// so that `binaries[ref_id]` works without off-by-N surprises — this
 /// matches how KeePass writers actually use the pool, which is always
 /// densely numbered from zero.
+///
+/// The attachments the pool decodes to, together with any `binaries`
+/// already holds (from an earlier `<Binaries>` block), may total at most
+/// `max_total` bytes ([`super::MAX_KDBX3_BINARY_POOL_BYTES`] outside
+/// tests); past that the decode fails with [`XmlError::InvalidValue`],
+/// before inflating any more.
 fn read_binaries_pool<R: std::io::BufRead>(
     reader: &mut Reader<R>,
     buf: &mut Vec<u8>,
     binaries: &mut Vec<Binary>,
+    max_total: usize,
 ) -> Result<(), XmlError> {
+    let mut remaining = binaries
+        .iter()
+        .try_fold(max_total, |left, b| left.checked_sub(b.data.len()))
+        .ok_or_else(|| binary_pool_too_large(max_total))?;
     let mut depth: i32 = 0;
     loop {
         match reader.read_event_into(buf) {
@@ -1925,7 +1941,8 @@ fn read_binaries_pool<R: std::io::BufRead>(
                 if depth == 0 && name == "Binary" {
                     let (id, compressed) = parse_binary_attributes(&e)?;
                     let text = read_text(reader, buf)?;
-                    let bin = decode_kdbx3_binary(&text, compressed)?;
+                    let bin = decode_kdbx3_binary(&text, compressed, remaining, max_total)?;
+                    remaining -= bin.data.len();
                     insert_binary_at(binaries, id, bin);
                     continue;
                 }
@@ -2026,22 +2043,48 @@ fn parse_binary_attributes(e: &BytesStart<'_>) -> Result<(u32, bool), XmlError> 
     Ok((id, compressed))
 }
 
-fn decode_kdbx3_binary(text: &str, compressed: bool) -> Result<Binary, XmlError> {
+/// The error for a KDBX3 pool whose attachments decode to more than
+/// `max_total` bytes in total.
+fn binary_pool_too_large(max_total: usize) -> XmlError {
+    XmlError::InvalidValue {
+        element: "Binaries",
+        detail: format!("attachments exceed the KDBX3 pool total of {max_total} bytes"),
+    }
+}
+
+/// Decode one KDBX3 pool payload, refusing it if it decodes to more than
+/// `max_len` bytes (what is left of the pool's `max_total`) or,
+/// compressed, if it inflates past the per-payload
+/// [`crate::crypto::compression::DEFAULT_LIMIT_BYTES`].
+fn decode_kdbx3_binary(
+    text: &str,
+    compressed: bool,
+    max_len: usize,
+    max_total: usize,
+) -> Result<Binary, XmlError> {
     let trimmed = text.trim();
     let raw = BASE64.decode(trimmed).map_err(|e| XmlError::InvalidValue {
         element: "Binary",
         detail: format!("payload is not valid base64: {e}"),
     })?;
     let data = if compressed {
-        crate::crypto::decompress(crate::format::CompressionFlags::Gzip, &raw).map_err(|e| {
-            XmlError::InvalidValue {
-                element: "Binary",
-                detail: format!("compressed payload failed to decompress: {e}"),
-            }
-        })?
+        let limit = max_len.min(crate::crypto::compression::DEFAULT_LIMIT_BYTES);
+        crate::crypto::decompress_with_limit(crate::format::CompressionFlags::Gzip, &raw, limit)
+            .map_err(|e| match e {
+                CompressionError::OutputTooLarge { .. } if limit == max_len => {
+                    binary_pool_too_large(max_total)
+                }
+                e => XmlError::InvalidValue {
+                    element: "Binary",
+                    detail: format!("compressed payload failed to decompress: {e}"),
+                },
+            })?
     } else {
         raw
     };
+    if data.len() > max_len {
+        return Err(binary_pool_too_large(max_total));
+    }
     Ok(Binary {
         data,
         protected: false,
@@ -4219,6 +4262,67 @@ mod tests {
         assert_eq!(vault.binaries[0].data, b"hello");
         assert!(!vault.binaries[0].protected);
         assert_eq!(vault.binaries[1].data, b"world");
+    }
+
+    /// Read one `<Binaries>` block into `pool`, allowing `max_total`
+    /// bytes in all.
+    fn read_pool_snippet(
+        binaries_xml: &str,
+        pool: &mut Vec<Binary>,
+        max_total: usize,
+    ) -> Result<(), XmlError> {
+        let mut reader = Reader::from_reader(binaries_xml.as_bytes());
+        let mut buf = Vec::new();
+        assert!(matches!(
+            reader.read_event_into(&mut buf),
+            Ok(Event::Start(_))
+        ));
+        buf.clear();
+        read_binaries_pool(&mut reader, &mut buf, pool, max_total)
+    }
+
+    #[test]
+    fn kdbx3_binaries_pool_total_is_limited_across_entries_and_blocks() {
+        const TOTAL: usize = 10;
+        let four = BASE64.encode(gzip(b"1234"));
+        let two_entries = format!(
+            r#"<Binaries><Binary ID="0" Compressed="True">{four}</Binary><Binary ID="1" Compressed="True">{four}</Binary></Binaries>"#
+        );
+        let mut pool = Vec::new();
+        read_pool_snippet(&two_entries, &mut pool, TOTAL).expect("8 of 10 bytes fits");
+
+        // Each entry is within the limit on its own; the second block's
+        // first entry takes the total past it. The total counts what the
+        // pool already holds, so a second block can't start afresh.
+        let one_more =
+            format!(r#"<Binaries><Binary ID="2" Compressed="True">{four}</Binary></Binaries>"#);
+        let err = read_pool_snippet(&one_more, &mut pool, TOTAL).unwrap_err();
+        assert!(
+            matches!(
+                err,
+                XmlError::InvalidValue {
+                    element: "Binaries",
+                    ..
+                }
+            ),
+            "expected the pool total refused, got {err:?}"
+        );
+
+        // Uncompressed entries count too.
+        let plain = BASE64.encode(b"12345678901");
+        let err = read_pool_snippet(
+            &format!(r#"<Binaries><Binary ID="0">{plain}</Binary></Binaries>"#),
+            &mut Vec::new(),
+            TOTAL,
+        )
+        .unwrap_err();
+        assert!(matches!(
+            err,
+            XmlError::InvalidValue {
+                element: "Binaries",
+                ..
+            }
+        ));
     }
 
     #[test]
