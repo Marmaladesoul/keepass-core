@@ -163,6 +163,7 @@ pub(crate) fn decode_vault_checking_meta<E: From<XmlError>>(
     cipher: &mut InnerStreamCipher,
     mut check_meta: impl FnMut(&Meta) -> Result<(), E>,
 ) -> Result<Vault, E> {
+    check_xml_size(xml, super::MAX_XML_BYTES)?;
     let mut reader = Reader::from_reader(xml);
     reader.config_mut().trim_text(false);
 
@@ -228,6 +229,74 @@ pub(crate) fn decode_vault_checking_meta<E: From<XmlError>>(
         binaries,
         deleted_objects,
     })
+}
+
+/// Refuse a document whose XML, apart from its KDBX3 attachment pool,
+/// is longer than `max_len` bytes ([`super::MAX_XML_BYTES`] outside
+/// tests).
+///
+/// The pool's text (base64, decoding to fewer bytes than it takes) is
+/// left out because it is how KDBX3 carries attachments, which have a
+/// limit of their own. Measuring it costs a second pass over the
+/// document, taken only when the document as a whole is over the limit.
+fn check_xml_size(xml: &[u8], max_len: usize) -> Result<(), XmlError> {
+    if xml.len() <= max_len {
+        return Ok(());
+    }
+    let len = xml.len() - binaries_pool_len(xml)?;
+    if len > max_len {
+        return Err(XmlError::InvalidValue {
+            element: "KeePassFile",
+            detail: format!("{len} bytes of XML exceed the maximum of {max_len}"),
+        });
+    }
+    Ok(())
+}
+
+/// How many bytes of `xml` the `<KeePassFile><Meta><Binaries>` blocks
+/// take, tags included: the elements the decoder reads as the KDBX3
+/// attachment pool.
+fn binaries_pool_len(xml: &[u8]) -> Result<usize, XmlError> {
+    /// The depth of `<Binaries>` in `<KeePassFile><Meta><Binaries>`.
+    const POOL_DEPTH: usize = 3;
+    let mut reader = Reader::from_reader(xml);
+    let mut depth = 0;
+    let mut in_keepass_file = false;
+    let mut in_meta = false;
+    let mut pool_start = None;
+    let mut pool_len = 0;
+    loop {
+        let event_start = reader.buffer_position();
+        match reader
+            .read_event()
+            .map_err(|e| XmlError::Malformed(e.to_string()))?
+        {
+            Event::Start(e) => {
+                depth += 1;
+                let name = e.name();
+                match depth {
+                    1 => in_keepass_file = name.as_ref() == b"KeePassFile",
+                    2 => in_meta = in_keepass_file && name.as_ref() == b"Meta",
+                    POOL_DEPTH if in_meta && name.as_ref() == b"Binaries" => {
+                        pool_start = Some(event_start);
+                    }
+                    _ => {}
+                }
+            }
+            Event::End(_) => {
+                if depth == POOL_DEPTH
+                    && let Some(start) = pool_start.take()
+                {
+                    // Both offsets lie within `xml`, so they fit a usize.
+                    pool_len += usize::try_from(reader.buffer_position() - start)
+                        .expect("an offset into a slice fits a usize");
+                }
+                depth -= 1;
+            }
+            Event::Eof => return Ok(pool_len),
+            _ => {}
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -2509,6 +2578,41 @@ mod tests {
     </Group>
   </Root>
 </KeePassFile>"#
+    }
+
+    #[test]
+    fn xml_past_the_size_limit_is_refused_but_the_attachment_pool_is_not_counted() {
+        let pool = format!(
+            r#"<Binaries><Binary ID="0">{}</Binary></Binaries>"#,
+            BASE64.encode([0u8; 300])
+        );
+        let doc = |meta_body: &str, group_name: &str| {
+            format!(
+                r"<KeePassFile><Meta>{meta_body}</Meta><Root><Group><UUID>AAAAAAAAAAAAAAAAAAAAAA==</UUID><Name>{group_name}</Name></Group></Root></KeePassFile>"
+            )
+        };
+        let small = doc("", "R");
+        let limit = small.len() + 10;
+
+        check_xml_size(small.as_bytes(), limit).expect("under the limit");
+        // A pool far larger than the limit doesn't count against it.
+        check_xml_size(doc(&pool, "R").as_bytes(), limit).expect("the pool is not counted");
+
+        let big = doc(&pool, &"x".repeat(12));
+        let err = check_xml_size(big.as_bytes(), limit).unwrap_err();
+        assert!(
+            matches!(
+                err,
+                XmlError::InvalidValue {
+                    element: "KeePassFile",
+                    ..
+                }
+            ),
+            "expected the XML refused, got {err:?}"
+        );
+        // A `<Binaries>` anywhere but in `<KeePassFile><Meta>` counts.
+        let misplaced = doc("", &format!("R</Name>{pool}<Name>"));
+        assert!(check_xml_size(misplaced.as_bytes(), limit).is_err());
     }
 
     #[test]

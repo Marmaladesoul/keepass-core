@@ -50,6 +50,21 @@ pub(crate) const MAX_KDBX3_BINARY_POOL_ID: u32 = 0xFFFF;
 /// total of 256 MiB could refuse a real attachment-heavy vault.
 pub(crate) const MAX_KDBX3_BINARY_POOL_BYTES: usize = 1024 * 1024 * 1024;
 
+/// The longest inner XML document the decoder reads, not counting a
+/// KDBX3 attachment pool (`<Meta><Binaries>`, held to
+/// [`MAX_KDBX3_BINARY_POOL_BYTES`] instead).
+///
+/// The compressed KDBX payload is held to
+/// [`crate::crypto::compression::DEFAULT_LIMIT_BYTES`], but on KDBX4 that
+/// covers the attachments too, so it can't be lowered to bound the XML.
+/// And XML built from many tiny elements decodes to tens of times its
+/// own size in memory, so 256 MiB of it could ask for several gigabytes.
+/// A real vault's XML, attachments aside, takes about a kilobyte per
+/// version of an entry: 128 MiB holds more than 100,000 versions, a
+/// vault of over 10,000 entries each carrying KeePass's default ten
+/// history versions, while halving what a hostile document can demand.
+pub(crate) const MAX_XML_BYTES: usize = 128 * 1024 * 1024;
+
 /// The deepest `<Group>` nesting a document may hold, counting the root
 /// group as the first level.
 ///
