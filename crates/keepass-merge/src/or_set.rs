@@ -41,21 +41,21 @@ pub(crate) fn read_custom_data_slot<T: DeserializeOwned + Default>(
     }
 }
 
-/// One `<CustomData>` slot as both sides of an entry merge hold it; see
-/// [`read_both_slots`].
+/// One `<CustomData>` slot as both sides of a merge (of an entry, or of
+/// the vault's Meta) hold it; see [`read_both_slots`].
 pub(crate) struct BothSlots<T> {
     pub(crate) local: T,
     pub(crate) remote: T,
     /// Whether both sides' values parsed. A value that doesn't (corrupt,
     /// or written by a newer version in a form this one can't read)
-    /// reads as empty in `local` or `remote`, and the merged entry must
+    /// reads as empty in `local` or `remote`, and the merged result must
     /// then keep local's slot as it was ([`keep_local_slot`]): writing a
     /// union back would replace that value with the other side's.
     pub(crate) parsed: bool,
 }
 
-/// Read the `<CustomData>` slot named `key` from both sides of an entry
-/// merge, as [`read_custom_data_slot`] does, without failing the merge
+/// Read the `<CustomData>` slot named `key` from both sides of a merge,
+/// as [`read_custom_data_slot`] does, without failing the merge
 /// over a value that doesn't parse.
 pub(crate) fn read_both_slots<T: DeserializeOwned + Default>(
     local: &[CustomDataItem],
@@ -83,7 +83,7 @@ pub(crate) fn keep_local_slot(
     merged.extend(local.iter().filter(|item| item.key == key).cloned());
 }
 
-/// Finish one slot of an entry merge: write `payload` (see
+/// Finish one slot of a merge: write `payload` (see
 /// [`write_custom_data_slot`]) as `merged`'s slot `key` when both sides'
 /// values parsed, else keep the slot as `local` holds it (see
 /// [`BothSlots::parsed`]). The merge-apply path is pure, so no
