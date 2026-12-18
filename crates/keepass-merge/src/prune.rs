@@ -93,9 +93,15 @@ pub fn prune_history_with_tombstones(
 /// [`keepass_core::kdbx::compute_history_drop_count`], the rule the
 /// save path's own truncation uses, so anything that trims history
 /// through this function drops the same records a save would. Use it
-/// when the caller needs the dropped records themselves, for example
-/// to tombstone some of them; [`prune_history_with_tombstones`] is
-/// built on it.
+/// when the caller needs the dropped records themselves;
+/// [`prune_history_with_tombstones`] is built on it.
+///
+/// This writes **no** tombstones. In a vault that syncs with peers, a
+/// dropped record a peer still holds comes back on the next merge
+/// unless the caller tombstones it, or the peer is certain to drop it
+/// under the same budget. When in doubt, use
+/// [`prune_history_with_tombstones`], which tombstones every record it
+/// drops.
 ///
 /// A negative budget is unlimited, as in the format. Returns an
 /// empty vector, leaving `history` untouched, when it already fits.

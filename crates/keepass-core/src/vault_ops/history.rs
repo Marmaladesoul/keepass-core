@@ -68,8 +68,9 @@ pub(crate) fn should_snapshot_now(
 /// makes that agreement structural rather than a matter of keeping
 /// two copies of the heuristic aligned by inspection.
 ///
-/// (`keepass-merge`'s `prune_history_with_tombstones` is the
-/// in-workspace consumer that does exactly this.)
+/// (`keepass-merge`'s `drain_history_over_budget` is the in-workspace
+/// consumer; its `prune_history_with_tombstones` is built on it and
+/// does exactly this.)
 #[must_use]
 pub fn compute_history_drop_count(history: &[Entry], max_items: i32, max_size: i64) -> usize {
     let mut drop_count: usize = 0;
