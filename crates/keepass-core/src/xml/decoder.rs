@@ -134,12 +134,12 @@ pub fn decode_vault(xml: &[u8]) -> Result<Vault, XmlError> {
 /// keeps the bare name doesn't depend on document order. Equal names are
 /// first-wins here, the first keeping the name and a later one becoming
 /// `"k (2)"`, where KeePass and KeePassXC are last-wins: on reading,
-/// each keeps the last value under the name and drops the earlier ones. Two `<CustomData>` blocks on one owner are read as
-/// one collection. Each history snapshot is numbered on its own, so where
-/// versions of an entry hold different sets of equal names, one written
-/// name can take a different number in the live entry than in a
-/// snapshot. (A second `<String>` for a standard field replaces the
-/// first, as in KeePass.)
+/// each keeps the last value under the name and drops the earlier ones.
+/// Two `<CustomData>` blocks on one owner are read as one collection.
+/// Each history snapshot is numbered on its own, so where versions of an
+/// entry hold different sets of equal names, one written name can take a
+/// different number in the live entry than in a snapshot. (A second
+/// `<String>` for a standard field replaces the first, as in KeePass.)
 ///
 /// Every live entry, and every group, is read with a UUID of its own. A
 /// file can hold two with one UUID (KeePass 2.x keeps both), which

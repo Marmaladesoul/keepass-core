@@ -223,17 +223,30 @@ pub(super) fn apply_concurrent_group_moves(local: &mut Vault, remote: &Vault) {
                 continue;
             }
             let local_parent = local_parents.get(&id).copied();
-            let Some((detached, _)) = local.root.detach_group(id) else {
+            let Some((detached, old_parent_id)) = local.root.detach_group(id) else {
                 continue;
             };
-            any_moved = true;
             let name = detached.name.clone();
-            local
-                .root
-                .group_mut(new_parent_id)
-                .expect("is_safe_reparent: the new parent is present and outside the moved group")
-                .groups
-                .push(detached);
+            // `is_safe_reparent` found the new parent outside the group, so
+            // it is still there; but a tree holding two groups with one UUID
+            // can detach a different one than it checked. Then the group
+            // goes back under the parent it came from, which stays in the
+            // tree, and no move is counted.
+            let moves_there = local.root.group(new_parent_id).is_some();
+            let target = if moves_there {
+                new_parent_id
+            } else {
+                old_parent_id
+            };
+            match local.root.group_mut(target) {
+                Some(parent) => parent.groups.push(detached),
+                // Can't happen (see above); keep the group rather than lose it.
+                None => local.root.groups.push(detached),
+            }
+            if !moves_there {
+                continue;
+            }
+            any_moved = true;
             if let Some(local_parent) = local_parent {
                 crate::events::emit(&crate::MergeEvent::GroupConcurrentMove {
                     group: id,
