@@ -60,6 +60,18 @@ pub enum TombstoneReason {
     Other,
 }
 
+impl TombstoneReason {
+    /// Orders reasons for breaking an exact tie between two records of
+    /// one deletion: specific reasons first, by their name as stored,
+    /// then [`Self::Other`]. Built from the stored name, so every version
+    /// that knows both reasons orders them alike, and one that knows only
+    /// one reads the other as `Other`, which sorts last.
+    pub(crate) fn tie_order(self) -> (bool, String) {
+        let name = serde_json::to_string(&self).expect("a reason serialises infallibly");
+        (self == Self::Other, name)
+    }
+}
+
 /// One tombstoned history record.
 ///
 /// Identified by `(mtime, hash)`: `mtime` alone is not a unique key
@@ -873,7 +885,7 @@ mod tests {
     }
 
     #[test]
-    fn a_tie_keeps_a_specific_reason_over_other_in_either_order() {
+    fn a_tie_settles_on_one_reason_in_either_order() {
         let history = |reason| HistoryTombstone {
             mtime: Some(ts(2026, 1, 15)),
             hash: fixed_hash(1),
@@ -890,14 +902,20 @@ mod tests {
                 TagRemoval::new(ts(2026, 5, 24)).with_reason(reason),
             )]),
         };
-        let (specific, other) = (TombstoneReason::QuotaTrim, TombstoneReason::Other);
-        for (a, b) in [(specific, other), (other, specific)] {
-            let h = union_history_tombstones(&[history(a)], &[history(b)]);
-            assert_eq!(h[0].reason, specific);
-            let at = union_attachment_tombstones(&[attachment(a)], &[attachment(b)]);
-            assert_eq!(at[0].reason, specific);
-            let t = union_tag_states(&tags(a), &tags(b));
-            assert_eq!(t.remove["t"].reason, specific);
+        // Between two specific reasons the one whose stored name sorts
+        // first (`conflict_cleanup` < `quota_trim`) wins.
+        for (winner, loser) in [
+            (TombstoneReason::QuotaTrim, TombstoneReason::Other),
+            (TombstoneReason::ConflictCleanup, TombstoneReason::QuotaTrim),
+        ] {
+            for (a, b) in [(winner, loser), (loser, winner)] {
+                let h = union_history_tombstones(&[history(a)], &[history(b)]);
+                assert_eq!(h[0].reason, winner);
+                let at = union_attachment_tombstones(&[attachment(a)], &[attachment(b)]);
+                assert_eq!(at[0].reason, winner);
+                let t = union_tag_states(&tags(a), &tags(b));
+                assert_eq!(t.remove["t"].reason, winner);
+            }
         }
     }
 

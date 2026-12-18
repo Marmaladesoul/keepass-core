@@ -45,7 +45,9 @@ pub(super) fn apply_group_tree(local: &mut Vault, remote: &Vault) {
     add_remote_only_groups(local, remote);
 
     // Pass 4: reparent groups whose parent differs between sides and
-    // whose remote `location_changed` is strictly newer. Spec §2.2
+    // whose remote `location_changed` is strictly newer. A group moved
+    // under one local deleted brings it back (see
+    // `materialize_group_tombstones`). Spec §2.2
     // arbitrates concurrent group-moves via LWW on `location_changed`
     // — the kdbx-native "when was this last reparented" signal.
     // Must run AFTER `add_remote_only_groups`: a group moved into a
@@ -146,11 +148,13 @@ pub(super) fn apply_concurrent_entry_moves(local: &mut Vault, remote: &Vault) {
 /// local_parent` and `remote.location_changed > local.location_changed`,
 /// detach the group from its local parent and re-attach it under the
 /// remote-side parent — provided the move is structurally safe: the new
-/// parent is in local, and isn't the group itself or a descendant of it
-/// (that relocation would create a cycle). An unsafe move is skipped,
-/// with the locally-recorded position retained. A parent missing from
-/// local is the remote root when the two vaults' roots differ: a group
-/// directly under remote's root stays where local has it.
+/// parent is in local, isn't the group itself or a descendant of it
+/// (that relocation would create a cycle), and wouldn't nest groups
+/// deeper than [`keepass_core::xml::MAX_GROUP_DEPTH`] (a tree no KDBX
+/// file can be saved with). An unsafe move is skipped, with the
+/// locally-recorded position retained. Remote's root stands for local's
+/// root, so when the two vaults' roots differ a group remote moved to
+/// its top level moves to local's.
 ///
 /// Whether a move is safe can depend on another move: a group moved
 /// under a group that is, until its own move, still beneath it. So the
@@ -173,10 +177,11 @@ pub(super) fn apply_concurrent_group_moves(local: &mut Vault, remote: &Vault) {
     // first; the root's `None` parent is filtered out so the map holds
     // only child→parent edges (root has no parent), matching the old
     // `collect_parents`.
+    let (local_root, remote_root) = (local.root.id, remote.root.id);
     let remote_parents: HashMap<GroupId, GroupId> = remote
         .root
         .iter_groups_with_parent()
-        .filter_map(|(g, p)| p.map(|pid| (g.id, pid)))
+        .filter_map(|(g, p)| p.map(|pid| (g.id, if pid == remote_root { local_root } else { pid })))
         .collect();
     let remote_loc: HashMap<GroupId, Option<chrono::DateTime<chrono::Utc>>> = remote
         .root
@@ -264,8 +269,9 @@ pub(super) fn apply_concurrent_group_moves(local: &mut Vault, remote: &Vault) {
 }
 
 /// `true` iff `subject` can be moved under `new_parent` in `root`'s tree:
-/// both are in it, and the move preserves a tree (no cycle): the new
-/// parent is neither the subject itself nor any descendant of it.
+/// both are in it, the move preserves a tree (no cycle): the new parent
+/// is neither the subject itself nor any descendant of it, and the tree
+/// stays within [`keepass_core::xml::MAX_GROUP_DEPTH`] levels.
 fn is_safe_reparent(root: &Group, subject: GroupId, new_parent: GroupId) -> bool {
     if subject == new_parent || root.group(new_parent).is_none() {
         return false;
@@ -278,7 +284,29 @@ fn is_safe_reparent(root: &Group, subject: GroupId, new_parent: GroupId) -> bool
     // `Group::group` is self-inclusive, but `subject == new_parent` is
     // already rejected above, so a hit here can only be a *proper*
     // descendant of `subject` — exactly the cycle-inducing case.
-    subject_group.group(new_parent).is_none()
+    if subject_group.group(new_parent).is_some() {
+        return false;
+    }
+    depth_of(root, new_parent, 1).is_some_and(|parent_depth| {
+        parent_depth + height(subject_group) <= keepass_core::xml::MAX_GROUP_DEPTH
+    })
+}
+
+/// The level of the group `id` in `group`'s subtree, `group` being at
+/// `depth`.
+fn depth_of(group: &Group, id: GroupId, depth: u32) -> Option<u32> {
+    if group.id == id {
+        return Some(depth);
+    }
+    group
+        .groups
+        .iter()
+        .find_map(|child| depth_of(child, id, depth + 1))
+}
+
+/// How many levels `group`'s subtree spans, `group` itself being one.
+fn height(group: &Group) -> u32 {
+    1 + group.groups.iter().map(height).max().unwrap_or(0)
 }
 
 pub(super) fn take_later_group_metadata(local: &mut Group, remote: &Group) {
@@ -323,8 +351,11 @@ pub(super) fn take_later_group_metadata(local: &mut Group, remote: &Group) {
 /// [`apply_concurrent_group_moves`] leaves a group where each side has
 /// it: a cycle of moves across the two sides (two or more groups each
 /// moved under the next), a group under different parents with equal or
-/// missing location-change times on both sides, or a group under the
-/// remote root when the two roots differ. The group's edit time
+/// missing location-change times on both sides, or a move that would
+/// nest groups too deep. A group one side deleted that the other
+/// moved a live group under comes back to hold it: the moved group is
+/// content under it, and a tombstoned group with surviving content
+/// stays. The group's edit time
 /// is the later of the two sides' (`remote_root` supplies remote's), since
 /// group times are only reconciled after `apply_merge` returns.
 pub(super) fn materialize_group_tombstones(

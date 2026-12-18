@@ -361,43 +361,90 @@ fn group_moves_that_depend_on_each_other_are_all_made() {
 }
 
 #[test]
-fn a_group_under_the_other_roots_root_stays_where_it_is() {
-    // The two vaults' root groups have different UUIDs, so remote's root
-    // isn't in local. A shared group remote moved later is under remote's
-    // root: the move has no parent to land in.
+fn a_group_moved_to_the_top_level_converges_when_the_roots_differ() {
+    // The two vaults' root groups have different UUIDs. One side moved a
+    // shared group from under `Other` to its top level, later than the
+    // other placed it; the merge carries the move to the other side's top
+    // level, in either direction and either order of first contact.
     let shared = GroupId(Uuid::from_u128(0x10));
     let other = GroupId(Uuid::from_u128(0x20));
     let t1 = ts(2026, 1, 1, 0, 1, 0);
     let t2 = ts(2026, 1, 1, 0, 2, 0);
-    for local_is_older in [true, false] {
-        let (local_loc, remote_loc) = if local_is_older { (t1, t2) } else { (t2, t1) };
-        let mut local = Vault::empty(GroupId(Uuid::from_u128(0xA)));
-        group_times(group_in(&mut local.root, 0x20, "Other"), t1);
-        let under = local.root.group_mut(other).unwrap();
-        group_times(group_in(under, 0x10, "Shared"), local_loc);
-        let mut remote = Vault::empty(GroupId(Uuid::from_u128(0xB)));
-        group_times(group_in(&mut remote.root, 0x20, "Other"), t1);
-        group_times(group_in(&mut remote.root, 0x10, "Shared"), remote_loc);
-
-        // Local merging remote: remote's parent is remote's root, which
-        // local hasn't got, so the group stays. Remote merging local:
-        // local's parent is a group remote has too, so the group moves
-        // there exactly when local moved it later.
-        let remote_after = if local_is_older {
-            remote.root.id
+    let vault = |root: u128, shared_on_top: bool, shared_at| {
+        let mut v = Vault::empty(GroupId(Uuid::from_u128(root)));
+        group_times(group_in(&mut v.root, 0x20, "Other"), t1);
+        let parent = if shared_on_top {
+            &mut v.root
         } else {
-            other
+            v.root.group_mut(other).unwrap()
         };
-        for (name, vault, from, after) in [
-            ("local", &mut local.clone(), &remote, other),
-            ("remote", &mut remote.clone(), &local, remote_after),
-        ] {
-            merge_into(vault, from);
-            assert_eq!(
-                vault.root.group_parent(shared),
-                Some(after),
-                "{name} (local older: {local_is_older})"
-            );
+        group_times(group_in(parent, 0x10, "Shared"), shared_at);
+        v
+    };
+    for local_moved in [true, false] {
+        for local_merges_first in [true, false] {
+            let case =
+                format!("local moved: {local_moved}, local merges first: {local_merges_first}");
+            let (local_at, remote_at) = if local_moved { (t2, t1) } else { (t1, t2) };
+            let mut local = vault(0xA, local_moved, local_at);
+            let mut remote = vault(0xB, !local_moved, remote_at);
+            if local_merges_first {
+                sync_both_ways(&mut remote, &mut local, 2);
+            } else {
+                sync_both_ways(&mut local, &mut remote, 2);
+            }
+            for (name, vault) in [("local", &local), ("remote", &remote)] {
+                assert_eq!(
+                    vault.root.group_parent(shared),
+                    Some(vault.root.id),
+                    "{name}: {case}"
+                );
+            }
         }
+    }
+}
+
+#[test]
+fn a_group_move_that_would_nest_groups_too_deep_is_skipped() {
+    // Local nests a chain under its root as deep as a vault may go, and
+    // holds `Moved` (with one child) at the top level. Remote moved
+    // `Moved` later under a group of the chain: allowed while the tree
+    // stays within the limit, skipped past it.
+    let max = u128::from(keepass_core::xml::MAX_GROUP_DEPTH);
+    let moved = GroupId(Uuid::from_u128(0x1_0000));
+    let t1 = ts(2026, 1, 1, 0, 1, 0);
+    let t2 = ts(2026, 1, 1, 0, 2, 0);
+    // The chain's groups are 1..max, group n at level n + 1.
+    let vault = |moved_under: Option<u128>, at| {
+        let mut v = Vault::empty(GroupId(Uuid::nil()));
+        let mut parent = &mut v.root;
+        for n in 1..max {
+            parent = group_in(parent, n, &format!("G{n}"));
+            group_times(parent, t1);
+        }
+        let parent = match moved_under {
+            Some(n) => v.root.group_mut(GroupId(Uuid::from_u128(n))).unwrap(),
+            None => &mut v.root,
+        };
+        let group = group_in(parent, 0x1_0000, "Moved");
+        group_times(group, at);
+        group_times(group_in(group, 0x1_0001, "Child"), t1);
+        v
+    };
+    // `Moved` and its child span two levels, so under the group at level
+    // max - 2 the tree reaches exactly max levels.
+    for (under, allowed) in [(max - 3, true), (max - 2, false)] {
+        let mut local = vault(None, t1);
+        merge_into(&mut local, &vault(Some(under), t2));
+        let expected = if allowed {
+            GroupId(Uuid::from_u128(under))
+        } else {
+            local.root.id
+        };
+        assert_eq!(
+            local.root.group_parent(moved),
+            Some(expected),
+            "under G{under}"
+        );
     }
 }

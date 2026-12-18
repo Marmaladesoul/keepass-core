@@ -182,17 +182,18 @@ pub(crate) trait TombstoneMember: OrSetMember {
 /// tombstones): the earlier deletion event is the canonical one, so
 /// deletion-time provenance reflects when the user intent first
 /// occurred; an exact tie is broken by the lexicographically smaller
-/// `origin`, and then by a specific reason over
-/// [`TombstoneReason::Other`]. The last is what a version that doesn't
-/// know a reason writes it back as, so one record held with the reason
-/// by one replica and as `Other` by another converges on the reason.
-/// Returns `true` when `candidate` should displace `incumbent`.
+/// `origin`, and then by the reason ([`TombstoneReason::tie_order`]):
+/// any specific reason over [`TombstoneReason::Other`], which is what a
+/// version that doesn't know a reason writes it back as, so one record
+/// held with the reason by one replica and as `Other` by another
+/// converges on the reason; and between two specific reasons, a fixed
+/// order every version agrees on. Returns `true` when `candidate` should
+/// displace `incumbent`.
 pub(crate) fn earliest_wins<T: TombstoneMember>(candidate: &T, incumbent: &T) -> bool {
     (candidate.issued_at(), candidate.origin()) < (incumbent.issued_at(), incumbent.origin())
         || ((candidate.issued_at(), candidate.origin())
             == (incumbent.issued_at(), incumbent.origin())
-            && incumbent.reason() == TombstoneReason::Other
-            && candidate.reason() != TombstoneReason::Other)
+            && candidate.reason().tie_order() < incumbent.reason().tie_order())
 }
 
 /// Latest-issued-wins collision policy (conflict resolutions): the most
