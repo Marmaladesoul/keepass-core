@@ -54,6 +54,10 @@ It is **not** responsible for:
 - Memory protection beyond `zeroize` on `Drop` for sensitive types
 - Protection against a compromised process or host
 
+## Inner-stream protection of fields
+
+KDBX can additionally encrypt individual field values inside the already encrypted payload ("inner-stream protection"), as a vault's `MemoryProtection` settings ask. `keepass-core` reads protected values of every field, but writes `Title`, `UserName`, `URL` and `Notes` without that protection even when the vault's settings ask for it, always protects `Password`, and protects each custom field as its own flag says. The vault's `MemoryProtection` flags are written back unchanged. The outer encryption of the file still covers every field.
+
 ## Supply chain
 
 See [SUPPLY_CHAIN.md](SUPPLY_CHAIN.md) for the policy applied to

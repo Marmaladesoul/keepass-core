@@ -27,23 +27,28 @@
 //! event stream with a small manual state machine. No DOM allocation,
 //! constant-ish memory regardless of vault size.
 
-use std::collections::HashSet;
+use std::borrow::Cow;
+use std::collections::{HashMap, HashSet};
+use std::fmt::Write as _;
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64;
 use chrono::{DateTime, Utc};
 use quick_xml::Reader;
-use quick_xml::events::{BytesStart, Event};
+use quick_xml::events::attributes::Attribute;
+use quick_xml::events::{BytesCData, BytesStart, BytesText, Event};
+use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
 use super::reader::XmlError;
-use crate::crypto::InnerStreamCipher;
+use super::{NoCharacter, RawText};
+use crate::crypto::{CompressionError, InnerStreamCipher};
 use crate::model::{
     Attachment, AutoType, AutoTypeAssociation, Binary, CustomDataItem, CustomField, CustomIcon,
     DeletedObject, Entry, EntryId, Group, GroupId, KDBX_TIMESTAMP_MIN_UNIX_SECS, MemoryProtection,
     Meta, Timestamps, UnknownElement, Vault, clamp_to_kdbx_range, is_kdbx_text_char,
     kdbx_timestamp_from_unix_secs, retain_kdbx_text,
-    types::{UniqueNames, parse_tags},
+    types::{NameKind, UniqueNames, parse_tags},
 };
 
 /// Seconds between `0001-01-01T00:00:00Z` (KeePass's epoch) and
@@ -112,21 +117,46 @@ pub fn decode_vault(xml: &[u8]) -> Result<Vault, XmlError> {
 ///   replaced with U+FFFD (`'\u{FFFD}'`). The read is lossy but visible:
 ///   the field still opens under a name that shows something was there,
 ///   and a replaced key never becomes a standard field name (`Title`,
-///   `UserName`, `Password`, `URL`, `Notes`) or takes the name of another
-///   key. (Keys the file wrote legally are kept as written, duplicates
-///   included.) If the
-///   replaced key equals another key in the same collection (the other
-///   fields of the same entry or history snapshot, or the other custom
-///   data items of the same owner), it gets the first of `" (2)"`,
-///   `" (3)"`, ... that no key in the collection has. Which replaced key
-///   keeps the bare name is deterministic: they take names in the order
-///   of the keys as written, so it doesn't depend on document order
-///   (except between keys written identically, which take names in
-///   document order). A key the file wrote legally always keeps its
-///   name. Each history snapshot is numbered on its own, so where
-///   versions of an entry hold different sets of colliding keys, one
-///   written key can take a different number in the live entry than in
-///   a snapshot.
+///   `UserName`, `Password`, `URL`, `Notes`).
+///
+/// Every key in a collection (the custom fields of one entry or history
+/// snapshot, the custom data items of one owner) and every attachment
+/// name on one entry or snapshot is read as unique. A file can hold two
+/// equal ones, written legally by another tool or equal once replaced,
+/// and readers that key by name would keep only one of them. A name the
+/// file wrote legally keeps it where it first occurs. Each later
+/// occurrence of it, in document order, and then each replaced key, in
+/// the order of the keys as written (then of document order, for keys
+/// written identically), takes the first of `" (2)"`, `" (3)"`, ... that
+/// no name in the collection has; for an attachment the number goes
+/// before the extension (`"a (2).txt"`), so the file keeps its type. So a
+/// replaced key never takes a legal key's name, and which replaced key
+/// keeps the bare name doesn't depend on document order. Equal names are
+/// first-wins here, the first keeping the name and a later one becoming
+/// `"k (2)"`, where KeePass and KeePassXC are last-wins: on reading,
+/// each keeps the last value under the name and drops the earlier ones.
+/// Two `<CustomData>` blocks on one owner are read as one collection.
+/// Each history snapshot is numbered on its own, so where versions of an
+/// entry hold different sets of equal names, one written name can take a
+/// different number in the live entry than in a snapshot. (A second
+/// `<String>` for a standard field replaces the first, as in KeePass.)
+///
+/// Every live entry, and every group, is read with a UUID of its own. A
+/// file can hold two with one UUID (KeePass 2.x keeps both), which
+/// readers that key by UUID would merge into one. The first in tree
+/// order (a group's entries, then its subgroups, depth first) keeps the
+/// UUID; each later one is given a version 8 UUID taken from SHA-256 over
+/// a fixed label, the original UUID and how many times it has been met,
+/// so every reader of the file derives the same one, skipping any UUID
+/// the file already gave another entry or group. A repeat's history
+/// snapshots take its new UUID; entries and groups are counted
+/// separately.
+///
+/// A character reference that names no character, a lone UTF-16
+/// surrogate or a number past U+10FFFF, is read the same way: dropped
+/// from a value, U+FFFD in a key. A surrogate pair written as two
+/// references (a high one directly followed by a low one) reads as the
+/// character it encodes.
 ///
 /// The encoder writes a replaced key as it now reads, so a decoded vault
 /// saves; it refuses a key that isn't already KDBX text (see
@@ -163,6 +193,7 @@ pub(crate) fn decode_vault_checking_meta<E: From<XmlError>>(
     cipher: &mut InnerStreamCipher,
     mut check_meta: impl FnMut(&Meta) -> Result<(), E>,
 ) -> Result<Vault, E> {
+    check_xml_size(xml, super::MAX_XML_BYTES)?;
     let mut reader = Reader::from_reader(xml);
     reader.config_mut().trim_text(false);
 
@@ -193,7 +224,12 @@ pub(crate) fn decode_vault_checking_meta<E: From<XmlError>>(
                     check_meta(&meta)?;
                     stack.pop();
                 } else if stack == ["KeePassFile", "Root", "Group"] && root.is_none() {
-                    root = Some(read_group(&mut reader, &mut buf, cipher, MAX_GROUP_DEPTH)?);
+                    root = Some(read_group(
+                        &mut reader,
+                        &mut buf,
+                        cipher,
+                        super::MAX_GROUP_DEPTH,
+                    )?);
                     stack.pop();
                 } else if stack == ["KeePassFile", "Root", "DeletedObjects"] {
                     deleted_objects = read_deleted_objects(&mut reader, &mut buf)?;
@@ -213,7 +249,8 @@ pub(crate) fn decode_vault_checking_meta<E: From<XmlError>>(
         buf.clear();
     }
 
-    let root = root.ok_or(XmlError::MissingElement("KeePassFile/Root/Group"))?;
+    let mut root = root.ok_or(XmlError::MissingElement("KeePassFile/Root/Group"))?;
+    give_repeated_ids_new_ids(&mut root);
     // KDBX3 populates `binaries` above via Meta/Binaries. KDBX4 leaves it
     // empty — the unlock pipeline replaces it with the inner-header
     // binaries after we return.
@@ -225,20 +262,209 @@ pub(crate) fn decode_vault_checking_meta<E: From<XmlError>>(
     })
 }
 
+/// Refuse a document whose XML, apart from its KDBX3 attachment pool,
+/// is longer than `max_len` bytes ([`super::MAX_XML_BYTES`] outside
+/// tests).
+///
+/// The pool's text (base64, decoding to fewer bytes than it takes) is
+/// left out because it is how KDBX3 carries attachments, which have a
+/// limit of their own. Measuring it costs a second pass over the
+/// document, taken only when the document as a whole is over the limit.
+fn check_xml_size(xml: &[u8], max_len: usize) -> Result<(), XmlError> {
+    if xml.len() <= max_len {
+        return Ok(());
+    }
+    let len = xml.len() - binaries_pool_len(xml)?;
+    if len > max_len {
+        return Err(XmlError::InvalidValue {
+            element: "KeePassFile",
+            detail: format!("{len} bytes of XML exceed the maximum of {max_len}"),
+        });
+    }
+    Ok(())
+}
+
+/// How many bytes of `xml` the `<KeePassFile><Meta><Binaries>` blocks
+/// take, tags included: the elements the decoder reads as the KDBX3
+/// attachment pool.
+fn binaries_pool_len(xml: &[u8]) -> Result<usize, XmlError> {
+    /// The depth of `<Binaries>` in `<KeePassFile><Meta><Binaries>`.
+    const POOL_DEPTH: usize = 3;
+    let mut reader = Reader::from_reader(xml);
+    let mut depth = 0;
+    let mut in_keepass_file = false;
+    let mut in_meta = false;
+    let mut pool_start = None;
+    let mut pool_len = 0;
+    loop {
+        let event_start = reader.buffer_position();
+        match reader
+            .read_event()
+            .map_err(|e| XmlError::Malformed(e.to_string()))?
+        {
+            Event::Start(e) => {
+                depth += 1;
+                let name = e.name();
+                match depth {
+                    1 => in_keepass_file = name.as_ref() == b"KeePassFile",
+                    2 => in_meta = in_keepass_file && name.as_ref() == b"Meta",
+                    POOL_DEPTH if in_meta && name.as_ref() == b"Binaries" => {
+                        pool_start = Some(event_start);
+                    }
+                    _ => {}
+                }
+            }
+            Event::End(_) => {
+                if depth == POOL_DEPTH
+                    && let Some(start) = pool_start.take()
+                {
+                    // Both offsets lie within `xml`, so they fit a usize.
+                    pool_len += usize::try_from(reader.buffer_position() - start)
+                        .expect("an offset into a slice fits a usize");
+                }
+                depth -= 1;
+            }
+            Event::Eof => return Ok(pool_len),
+            _ => {}
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Repeated UUIDs
+// ---------------------------------------------------------------------------
+
+/// Hashed into the UUID [`give_repeated_ids_new_ids`] gives an entry. Part
+/// of the file format in effect: changing it would make two versions of
+/// this crate read the same file with different UUIDs.
+const REPEATED_ENTRY_ID_DOMAIN: &[u8] = b"keepass-core repeated entry UUID";
+
+/// As [`REPEATED_ENTRY_ID_DOMAIN`], for a group.
+const REPEATED_GROUP_ID_DOMAIN: &[u8] = b"keepass-core repeated group UUID";
+
+/// Give each entry whose UUID an earlier entry in the tree already has a
+/// new UUID, and the same for groups, so every entry and every group is
+/// read with a UUID of its own.
+///
+/// A file can hold two live entries with one UUID (KeePass 2.x keeps
+/// both). Readers that key entries by UUID, such as the protected-field
+/// side table or a database with the UUID as primary key, would merge
+/// them into one, one entry taking the other's password, or fail. The
+/// first in tree order (a group's entries, then its subgroups, depth
+/// first) keeps its UUID. Each later one gets a UUID derived from the
+/// original and how many times it has been met (see [`derived_id`]), so
+/// every device reading the same file gives it the same new UUID. A
+/// derived UUID that some entry (or group) in the file already holds is
+/// skipped, so no holder ever loses its UUID to a repeat. Its
+/// history snapshots, which carry their entry's UUID, take the new one
+/// too. References elsewhere in the file (the recycle bin, a group's
+/// last top visible entry, a previous parent group) keep pointing at the
+/// first holder. So when a repeated group shares the recycle bin's UUID,
+/// `recycle_bin_uuid` still names the first holder, and the repeat's
+/// entries read as live, not recycled. Entries and groups are separate:
+/// an entry and a group may share a UUID.
+fn give_repeated_ids_new_ids(root: &mut Group) {
+    let mut entry_ids = RepeatedIds::new(REPEATED_ENTRY_ID_DOMAIN);
+    let mut group_ids = RepeatedIds::new(REPEATED_GROUP_ID_DOMAIN);
+    note_written_ids(root, &mut entry_ids, &mut group_ids);
+    give_repeated_ids_new_ids_in(root, &mut entry_ids, &mut group_ids);
+}
+
+/// Note as taken every UUID `group`'s subtree wrote for a live entry or
+/// a group, before any repeat derives one. Recursion is bounded by
+/// [`super::MAX_GROUP_DEPTH`], which the reader has enforced.
+fn note_written_ids(group: &Group, entry_ids: &mut RepeatedIds, group_ids: &mut RepeatedIds) {
+    group_ids.taken.insert(group.id.0);
+    entry_ids
+        .taken
+        .extend(group.entries.iter().map(|entry| entry.id.0));
+    for child in &group.groups {
+        note_written_ids(child, entry_ids, group_ids);
+    }
+}
+
+/// [`give_repeated_ids_new_ids`] for `group`'s subtree. Recursion is
+/// bounded by [`super::MAX_GROUP_DEPTH`], which the reader has enforced.
+fn give_repeated_ids_new_ids_in(
+    group: &mut Group,
+    entry_ids: &mut RepeatedIds,
+    group_ids: &mut RepeatedIds,
+) {
+    group.id.0 = group_ids.claim(group.id.0);
+    for entry in &mut group.entries {
+        let id = EntryId(entry_ids.claim(entry.id.0));
+        if id != entry.id {
+            entry.id = id;
+            for snapshot in &mut entry.history {
+                snapshot.id = id;
+            }
+        }
+    }
+    for child in &mut group.groups {
+        give_repeated_ids_new_ids_in(child, entry_ids, group_ids);
+    }
+}
+
+/// The UUIDs of one namespace (entries or groups).
+struct RepeatedIds {
+    domain: &'static [u8],
+    /// Every UUID the file wrote, and every UUID derived so far.
+    taken: HashSet<Uuid>,
+    /// The UUIDs whose first holder has been met, and so kept it.
+    kept: HashSet<Uuid>,
+    /// Per repeated UUID, the occurrence number to derive from next:
+    /// every lower one is taken. Keeps a file holding one UUID many times
+    /// linear.
+    next_occurrence: HashMap<Uuid, u64>,
+}
+
+impl RepeatedIds {
+    fn new(domain: &'static [u8]) -> Self {
+        Self {
+            domain,
+            taken: HashSet::new(),
+            kept: HashSet::new(),
+            next_occurrence: HashMap::new(),
+        }
+    }
+
+    /// `id` for its first holder, else the first [`derived_id`] of it
+    /// that isn't taken, now taken.
+    fn claim(&mut self, id: Uuid) -> Uuid {
+        if self.kept.insert(id) {
+            return id;
+        }
+        let occurrence = self.next_occurrence.entry(id).or_insert(1);
+        // Ends: finitely many UUIDs are taken.
+        loop {
+            let candidate = derived_id(self.domain, id, *occurrence);
+            *occurrence += 1;
+            if self.taken.insert(candidate) {
+                return candidate;
+            }
+        }
+    }
+}
+
+/// The UUID for occurrence `occurrence` (1 for the first repeat) of
+/// `id`: the first 16 bytes of SHA-256 over `domain`, `id`'s bytes and
+/// `occurrence` (8 bytes, little-endian), marked as an RFC 9562 version 8
+/// (custom) UUID. A pure function of its inputs, so every reader of a
+/// file derives the same one.
+fn derived_id(domain: &[u8], id: Uuid, occurrence: u64) -> Uuid {
+    let digest = Sha256::new()
+        .chain_update(domain)
+        .chain_update(id.as_bytes())
+        .chain_update(occurrence.to_le_bytes())
+        .finalize();
+    let mut bytes = [0u8; 16];
+    bytes.copy_from_slice(&digest[..16]);
+    uuid::Builder::from_custom_bytes(bytes).into_uuid()
+}
+
 // ---------------------------------------------------------------------------
 // Group reader
 // ---------------------------------------------------------------------------
-
-/// Maximum permitted nesting depth of `<Group>` elements in the inner
-/// XML payload.
-///
-/// `read_group` recurses for every nested `<Group>`, so a pathological
-/// (but otherwise-valid) inner XML — already past the HMAC and gzip
-/// bomb guards — that nests a million groups would blow the stack and
-/// abort the process. 64 levels is well past any real-world KeePass
-/// hierarchy and leaves comfortable headroom on every supported
-/// platform's default stack.
-const MAX_GROUP_DEPTH: u32 = 64;
 
 /// Read one `<Group>` and its contents. Assumes the opening `<Group>`
 /// tag has just been consumed by the caller; reads up to and including
@@ -249,7 +475,7 @@ const MAX_GROUP_DEPTH: u32 = 64;
 ///
 /// `depth_remaining` is decremented at each nested `<Group>` and the
 /// call returns [`XmlError::Malformed`] when it would reach zero —
-/// see [`MAX_GROUP_DEPTH`].
+/// see [`super::MAX_GROUP_DEPTH`].
 #[allow(clippy::too_many_lines)]
 fn read_group<R: std::io::BufRead>(
     reader: &mut Reader<R>,
@@ -259,7 +485,8 @@ fn read_group<R: std::io::BufRead>(
 ) -> Result<Group, XmlError> {
     if depth_remaining == 0 {
         return Err(XmlError::Malformed(format!(
-            "<Group> nesting exceeds maximum depth of {MAX_GROUP_DEPTH}"
+            "<Group> nesting exceeds maximum depth of {}",
+            super::MAX_GROUP_DEPTH
         )));
     }
     let mut group = Group {
@@ -281,6 +508,9 @@ fn read_group<R: std::io::BufRead>(
         unknown_xml: Vec::new(),
     };
 
+    // Custom data items whose key had characters replaced: see
+    // `make_keys_unique`.
+    let mut replaced_data_keys = Vec::new();
     // Depth 0 = directly inside <Group>; we only act on depth-0 tags.
     let mut depth: i32 = 0;
 
@@ -341,7 +571,12 @@ fn read_group<R: std::io::BufRead>(
                             continue;
                         }
                         "CustomData" => {
-                            group.custom_data = read_custom_data(reader, buf)?;
+                            read_custom_data(
+                                reader,
+                                buf,
+                                &mut group.custom_data,
+                                &mut replaced_data_keys,
+                            )?;
                             continue;
                         }
                         "PreviousParentGroup" => {
@@ -407,6 +642,12 @@ fn read_group<R: std::io::BufRead>(
             }
             Ok(Event::End(_)) => {
                 if depth == 0 {
+                    make_keys_unique(
+                        &mut group.custom_data,
+                        NameKind::Plain,
+                        replaced_data_keys,
+                        |item| &mut item.key,
+                    );
                     return Ok(group);
                 }
                 depth -= 1;
@@ -459,9 +700,10 @@ fn read_entry<R: std::io::BufRead>(
         unknown_xml: Vec::new(),
     };
 
-    // Custom fields whose key had characters replaced: see
-    // `make_replaced_keys_unique`.
+    // Custom fields and custom data items whose key had characters
+    // replaced: see `make_keys_unique`.
     let mut replaced_keys = Vec::new();
+    let mut replaced_data_keys = Vec::new();
     let mut depth: i32 = 0;
 
     loop {
@@ -534,7 +776,12 @@ fn read_entry<R: std::io::BufRead>(
                             continue;
                         }
                         "CustomData" => {
-                            entry.custom_data = read_custom_data(reader, buf)?;
+                            read_custom_data(
+                                reader,
+                                buf,
+                                &mut entry.custom_data,
+                                &mut replaced_data_keys,
+                            )?;
                             continue;
                         }
                         "QualityCheck" => {
@@ -600,9 +847,26 @@ fn read_entry<R: std::io::BufRead>(
             }
             Ok(Event::End(_)) => {
                 if depth == 0 {
-                    make_replaced_keys_unique(&mut entry.custom_fields, replaced_keys, |f| {
-                        &mut f.key
-                    });
+                    make_keys_unique(
+                        &mut entry.custom_fields,
+                        NameKind::Plain,
+                        replaced_keys,
+                        |f| &mut f.key,
+                    );
+                    make_keys_unique(
+                        &mut entry.custom_data,
+                        NameKind::Plain,
+                        replaced_data_keys,
+                        |item| &mut item.key,
+                    );
+                    // An attachment's name is read as a value, so none is
+                    // replaced.
+                    make_keys_unique(
+                        &mut entry.attachments,
+                        NameKind::FileName,
+                        Vec::new(),
+                        |a| &mut a.name,
+                    );
                     return Ok(entry);
                 }
                 depth -= 1;
@@ -948,12 +1212,13 @@ fn assign_well_known_field(entry: &mut Entry, key: &str, value: String, protecte
 /// as a character reference such as `&#xB;`. Both steps are
 /// [`retain_kdbx_text`], so the model holds what a save and reopen would.
 /// A protected value's text is base64, so this never touches its
-/// plaintext.
+/// plaintext. A character reference that names no character (see
+/// [`NoCharacter`]) is dropped too.
 fn read_text<R: std::io::BufRead>(
     reader: &mut Reader<R>,
     buf: &mut Vec<u8>,
 ) -> Result<String, XmlError> {
-    let mut text = read_raw_text(reader, buf)?;
+    let (mut text, _) = read_raw_text(reader, buf, NoCharacter::Drop)?;
     retain_kdbx_text(&mut text);
     Ok(text)
 }
@@ -973,14 +1238,16 @@ struct ReadKey {
 /// than drop it. Dropping could turn `Password&#x1;` into `Password` and
 /// let its value replace the entry's password, or merge two keys into
 /// one; a replaced key holds U+FFFD, so it is never a standard field
-/// name. Line breaks are still normalised. Two keys can still be equal
-/// once replaced: see [`make_replaced_keys_unique`].
+/// name. A character reference that names no character (see
+/// [`NoCharacter`]) reads as U+FFFD too. Line breaks are still
+/// normalised. Two keys can still be equal once replaced: see
+/// [`make_keys_unique`].
 fn read_key<R: std::io::BufRead>(
     reader: &mut Reader<R>,
     buf: &mut Vec<u8>,
 ) -> Result<ReadKey, XmlError> {
-    let written = read_raw_text(reader, buf)?;
-    if written.chars().all(is_kdbx_text_char) {
+    let (written, named_no_character) = read_raw_text(reader, buf, NoCharacter::Replace)?;
+    if !named_no_character && written.chars().all(is_kdbx_text_char) {
         let mut key = written;
         retain_kdbx_text(&mut key);
         return Ok(ReadKey { key, written: None });
@@ -1002,49 +1269,57 @@ fn read_key<R: std::io::BufRead>(
     })
 }
 
-/// Give every key in `replaced` a name no other key in `items` has.
+/// Give every item in `items` a key no other item in it has.
 ///
 /// `replaced` lists the items (by index) whose key [`read_key`] replaced
 /// characters in, each with the key as the file wrote it. Every other
-/// item keeps its key. A replaced key that equals another key (one the
-/// file wrote that way, or another replaced one) gets the first free
-/// `" (2)"`, `" (3)"`, ... suffix, from [`UniqueNames`].
-///
-/// Deterministic: the replaced keys take names in the order of the keys
-/// as written (then of document order, for keys written identically),
-/// so which one keeps the bare name doesn't depend on where it sits in
-/// the file.
-fn make_replaced_keys_unique<T>(
+/// key was written legally, and keeps its name where it first occurs.
+/// Then each later occurrence of a legal key, in document order, and
+/// each replaced key, in the order of the keys as written (then of
+/// document order, for keys written identically), takes the first of
+/// `" (2)"`, `" (3)"`, ... that no key in `items` has, from
+/// [`UniqueNames`] (before the extension, for `kind` file names). So the
+/// outcome doesn't depend on where a replaced
+/// key sits in the file, and a legal key never loses its name to one.
+fn make_keys_unique<T>(
     items: &mut [T],
+    kind: NameKind,
     mut replaced: Vec<(usize, String)>,
     key: impl Fn(&mut T) -> &mut String,
 ) {
-    if replaced.is_empty() {
+    let replaced_indices: HashSet<usize> = replaced.iter().map(|(i, _)| *i).collect();
+    let mut first_written = HashSet::new();
+    let mut repeated = Vec::new();
+    for (index, item) in items.iter_mut().enumerate() {
+        if !replaced_indices.contains(&index) && !first_written.insert(key(item).clone()) {
+            repeated.push(index);
+        }
+    }
+    if repeated.is_empty() && replaced.is_empty() {
         return;
     }
-    let replaced_indices: HashSet<usize> = replaced.iter().map(|(i, _)| *i).collect();
-    let mut names = UniqueNames::new(
-        items
-            .iter_mut()
-            .enumerate()
-            .filter(|(i, _)| !replaced_indices.contains(i))
-            .map(|(_, item)| key(item).clone()),
-    );
+    let mut names = UniqueNames::new(kind, first_written);
     // Stable, and `replaced` is in document order: ties keep it.
     replaced.sort_by(|(_, a), (_, b)| a.cmp(b));
-    for (index, _) in replaced {
+    for index in repeated
+        .into_iter()
+        .chain(replaced.into_iter().map(|(i, _)| i))
+    {
         let slot = key(&mut items[index]);
         *slot = names.claim(slot);
     }
 }
 
 /// Collect an element's text, entity and character references resolved,
-/// leaving the reader past its close tag. No normalisation.
+/// leaving the reader past its close tag. No normalisation. Returns the
+/// text, and whether a character reference in it named no character
+/// (written as `no_character` says).
 fn read_raw_text<R: std::io::BufRead>(
     reader: &mut Reader<R>,
     buf: &mut Vec<u8>,
-) -> Result<String, XmlError> {
-    let mut collected = String::new();
+    no_character: NoCharacter,
+) -> Result<(String, bool), XmlError> {
+    let mut collected = RawText::new(no_character);
     let mut depth: i32 = 0;
     loop {
         match reader.read_event_into(buf) {
@@ -1052,7 +1327,7 @@ fn read_raw_text<R: std::io::BufRead>(
             Ok(Event::Start(_)) => depth += 1,
             Ok(Event::End(_)) => {
                 if depth == 0 {
-                    return Ok(collected);
+                    return Ok(collected.finish());
                 }
                 depth -= 1;
             }
@@ -1063,7 +1338,7 @@ fn read_raw_text<R: std::io::BufRead>(
                 collected.push_str(&decoded);
             }
             Ok(Event::GeneralRef(r)) => {
-                collected.push_str(&super::resolve_general_ref(r.as_ref())?);
+                collected.push_reference(super::resolve_general_ref(r.as_ref())?);
             }
             Ok(Event::CData(c)) => {
                 let s = std::str::from_utf8(&c).map_err(|e| XmlError::Malformed(e.to_string()))?;
@@ -1169,63 +1444,86 @@ fn is_meta_singleton_child(name: &str) -> bool {
 /// Unknown self-closing elements (`<Foo/>`) are captured separately
 /// through [`capture_unknown_empty`]; this helper requires a matching
 /// end tag.
+///
+/// Characters XML doesn't allow (see [`is_kdbx_text_char`]) are left
+/// out as the subtree is captured, whether written raw, as a character
+/// reference, or as a reference that names no character, in text,
+/// attribute values, CDATA and comments alike; see [`legal_escaped`].
+/// So the encoder, which writes a capture back verbatim, never writes
+/// them. The file is never refused over one.
 fn capture_unknown_subtree<R: std::io::BufRead>(
     reader: &mut Reader<R>,
     start: BytesStart<'_>,
 ) -> Result<UnknownElement, XmlError> {
     let tag = tag_name(&start)?;
     let mut out = quick_xml::Writer::new(std::io::Cursor::new(Vec::new()));
-    out.write_event(Event::Start(start))
-        .map_err(|e| XmlError::Malformed(e.to_string()))?;
+    let write = |out: &mut quick_xml::Writer<_>, event: Event<'_>| {
+        out.write_event(event)
+            .map_err(|e| XmlError::Malformed(e.to_string()))
+    };
+    write(&mut out, Event::Start(legal_start(start)))?;
     let mut depth: i32 = 0;
     let mut inner_buf = Vec::new();
+    // Text and references as written, joined so a surrogate pair split
+    // across two references can be read whole; see `legal_escaped`.
+    let mut text_run = String::new();
     loop {
-        match reader.read_event_into(&mut inner_buf) {
-            Err(e) => return Err(XmlError::Malformed(e.to_string())),
-            Ok(Event::Start(e)) => {
-                depth += 1;
-                out.write_event(Event::Start(e))
-                    .map_err(|e| XmlError::Malformed(e.to_string()))?;
+        let event = reader
+            .read_event_into(&mut inner_buf)
+            .map_err(|e| XmlError::Malformed(e.to_string()))?;
+        match event {
+            Event::Text(t) => {
+                text_run.push_str(&t.decode().map_err(|e| XmlError::Malformed(e.to_string()))?);
+                inner_buf.clear();
+                continue;
             }
-            Ok(Event::End(e)) => {
+            // quick-xml reports `&amp;`, `&#xD;` and the like as their own
+            // event between two text events; keep each as written, or
+            // "R&amp;D" would come back as "RD".
+            Event::GeneralRef(r) => {
+                let name = r.decode().map_err(|e| XmlError::Malformed(e.to_string()))?;
+                text_run.push('&');
+                text_run.push_str(&name);
+                text_run.push(';');
+                inner_buf.clear();
+                continue;
+            }
+            _ => {}
+        }
+        if !text_run.is_empty() {
+            let legal = legal_escaped(&text_run).into_owned();
+            write(&mut out, Event::Text(BytesText::from_escaped(legal)))?;
+            text_run.clear();
+        }
+        match event {
+            Event::Start(e) => {
+                depth += 1;
+                write(&mut out, Event::Start(legal_start(e)))?;
+            }
+            Event::End(e) => {
+                write(&mut out, Event::End(e))?;
                 if depth == 0 {
-                    out.write_event(Event::End(e))
-                        .map_err(|e| XmlError::Malformed(e.to_string()))?;
                     break;
                 }
                 depth -= 1;
-                out.write_event(Event::End(e))
-                    .map_err(|e| XmlError::Malformed(e.to_string()))?;
             }
-            Ok(Event::Empty(e)) => {
-                out.write_event(Event::Empty(e))
-                    .map_err(|e| XmlError::Malformed(e.to_string()))?;
+            Event::Empty(e) => write(&mut out, Event::Empty(legal_start(e)))?,
+            Event::CData(t) => {
+                let text = t.decode().map_err(|e| XmlError::Malformed(e.to_string()))?;
+                let legal = without_illegal_chars(&text).into_owned();
+                write(&mut out, Event::CData(BytesCData::new(legal)))?;
             }
-            Ok(Event::Text(t)) => {
-                out.write_event(Event::Text(t))
-                    .map_err(|e| XmlError::Malformed(e.to_string()))?;
+            Event::Comment(t) => {
+                let text = t.decode().map_err(|e| XmlError::Malformed(e.to_string()))?;
+                let legal = without_illegal_chars(&text).into_owned();
+                write(&mut out, Event::Comment(BytesText::from_escaped(legal)))?;
             }
-            // quick-xml reports `&amp;`, `&#xD;` and the like as their own
-            // event between two text events; re-emit each unchanged, or
-            // "R&amp;D" would come back as "RD".
-            Ok(Event::GeneralRef(r)) => {
-                out.write_event(Event::GeneralRef(r))
-                    .map_err(|e| XmlError::Malformed(e.to_string()))?;
-            }
-            Ok(Event::CData(t)) => {
-                out.write_event(Event::CData(t))
-                    .map_err(|e| XmlError::Malformed(e.to_string()))?;
-            }
-            Ok(Event::Comment(t)) => {
-                out.write_event(Event::Comment(t))
-                    .map_err(|e| XmlError::Malformed(e.to_string()))?;
-            }
-            Ok(Event::Eof) => {
+            Event::Eof => {
                 return Err(XmlError::Malformed(format!("EOF inside unknown <{tag}>")));
             }
             // PIs and nested declarations are illegal inside a KeePass
             // element; drop them rather than refuse the document.
-            Ok(_) => {}
+            _ => {}
         }
         inner_buf.clear();
     }
@@ -1241,16 +1539,133 @@ fn capture_unknown_subtree<R: std::io::BufRead>(
 /// one-shot serialise of the `BytesStart` payload as an `Event::Empty`.
 ///
 /// Same fidelity contract as the subtree capture: structural, not
-/// byte-exact.
+/// byte-exact, and without characters XML doesn't allow.
 fn capture_unknown_empty(start: BytesStart<'_>) -> Result<UnknownElement, XmlError> {
     let tag = tag_name(&start)?;
     let mut out = quick_xml::Writer::new(std::io::Cursor::new(Vec::new()));
-    out.write_event(Event::Empty(start))
+    out.write_event(Event::Empty(legal_start(start)))
         .map_err(|e| XmlError::Malformed(e.to_string()))?;
     Ok(UnknownElement {
         tag,
         raw_xml: out.into_inner().into_inner(),
     })
+}
+
+/// `start` with each attribute value passed through [`legal_escaped`].
+///
+/// Kept untouched when no value holds anything to leave out. Otherwise
+/// the tag is rebuilt, which writes every value between double quotes:
+/// a value the file wrote between single quotes may hold a raw `"`, so
+/// that is written as `&quot;` (and a raw `<`, which no attribute value
+/// may hold, as `&lt;`) or the saved file wouldn't open.
+///
+/// Attributes this can't parse are kept as written: an unknown element's
+/// attributes are opaque here, and refusing the file over one would be
+/// out of all proportion.
+fn legal_start(start: BytesStart<'_>) -> BytesStart<'_> {
+    let is_legal = |start: &BytesStart<'_>| {
+        start.attributes().with_checks(false).all(|attr| {
+            attr.ok().is_none_or(|a| {
+                std::str::from_utf8(&a.value).map_or(true, |value| {
+                    matches!(legal_escaped(value), Cow::Borrowed(_))
+                })
+            })
+        })
+    };
+    if is_legal(&start) {
+        return start;
+    }
+    let mut cleaned = BytesStart::new(String::from_utf8_lossy(start.name().as_ref()).into_owned());
+    for attr in start.attributes().with_checks(false) {
+        let Ok(attr) = attr else {
+            return start;
+        };
+        let Ok(value) = std::str::from_utf8(&attr.value) else {
+            return start;
+        };
+        let value = legal_escaped(value)
+            .replace('"', "&quot;")
+            .replace('<', "&lt;");
+        cleaned.push_attribute(Attribute {
+            key: attr.key,
+            value: Cow::Owned(value.into_bytes()),
+        });
+    }
+    cleaned
+}
+
+/// `escaped`, XML text or an attribute value as written (references not
+/// yet resolved), without what XML doesn't allow in it:
+///
+/// - each character that isn't KDBX text ([`is_kdbx_text_char`]),
+/// - each character reference to one,
+/// - each reference that names no character: a number past U+10FFFF, or
+///   a UTF-16 surrogate that isn't half of a pair (a high one directly
+///   followed by a low one, which is written instead as one reference to
+///   the character they encode).
+///
+/// Every other reference is kept as written, including an entity name
+/// the decoder doesn't know. Borrowed when nothing was left out.
+fn legal_escaped(escaped: &str) -> Cow<'_, str> {
+    if !escaped.contains('&') {
+        return without_illegal_chars(escaped);
+    }
+    let mut out = String::with_capacity(escaped.len());
+    let mut high_surrogate = None;
+    let mut rest = escaped;
+    while let Some(c) = rest.chars().next() {
+        let reference = if c == '&' {
+            rest.find(';').map(|end| &rest[..=end])
+        } else {
+            None
+        };
+        let Some(reference) = reference else {
+            rest = &rest[c.len_utf8()..];
+            high_surrogate = None;
+            if is_kdbx_text_char(c) {
+                out.push(c);
+            }
+            continue;
+        };
+        rest = &rest[reference.len()..];
+        let name = &reference[1..reference.len() - 1];
+        let resolved = super::resolve_general_ref(name.as_bytes());
+        if let Ok(super::Reference::Surrogate(unit)) = resolved {
+            let joined = high_surrogate
+                .take()
+                .and_then(|high| char::decode_utf16([high, unit]).next())
+                .and_then(Result::ok);
+            if let Some(joined) = joined {
+                // Writing to a String can't fail.
+                let _ = write!(out, "&#x{:X};", u32::from(joined));
+            } else if super::HIGH_SURROGATES.contains(&unit) {
+                high_surrogate = Some(unit);
+            }
+            continue;
+        }
+        high_surrogate = None;
+        match resolved {
+            Ok(super::Reference::Char(c)) if !is_kdbx_text_char(c) => {}
+            Ok(super::Reference::OutOfRange) => {}
+            // Kept as written, less any character XML forbids.
+            _ => out.push_str(&without_illegal_chars(reference)),
+        }
+    }
+    if out == escaped {
+        Cow::Borrowed(escaped)
+    } else {
+        Cow::Owned(out)
+    }
+}
+
+/// `text` without the characters that aren't KDBX text
+/// ([`is_kdbx_text_char`]). Borrowed when it has none.
+fn without_illegal_chars(text: &str) -> Cow<'_, str> {
+    if text.chars().all(is_kdbx_text_char) {
+        Cow::Borrowed(text)
+    } else {
+        Cow::Owned(text.chars().filter(|&c| is_kdbx_text_char(c)).collect())
+    }
 }
 
 /// Allowlist of `<Meta>` child tag names the decoder produces typed
@@ -1429,6 +1844,9 @@ fn read_meta<R: std::io::BufRead>(
     binaries: &mut Vec<Binary>,
 ) -> Result<Meta, XmlError> {
     let mut meta = Meta::default();
+    // Custom data items whose key had characters replaced: see
+    // `make_keys_unique`.
+    let mut replaced_data_keys = Vec::new();
     let mut depth: i32 = 0;
 
     loop {
@@ -1438,7 +1856,12 @@ fn read_meta<R: std::io::BufRead>(
                 let name = tag_name(&e)?;
                 if depth == 0 {
                     if name == "Binaries" {
-                        read_binaries_pool(reader, buf, binaries)?;
+                        read_binaries_pool(
+                            reader,
+                            buf,
+                            binaries,
+                            super::MAX_KDBX3_BINARY_POOL_BYTES,
+                        )?;
                         continue;
                     }
                     if name == "MemoryProtection" {
@@ -1446,7 +1869,12 @@ fn read_meta<R: std::io::BufRead>(
                         continue;
                     }
                     if name == "CustomData" {
-                        meta.custom_data = read_custom_data(reader, buf)?;
+                        read_custom_data(
+                            reader,
+                            buf,
+                            &mut meta.custom_data,
+                            &mut replaced_data_keys,
+                        )?;
                         continue;
                     }
                     if name == "CustomIcons" {
@@ -1479,6 +1907,12 @@ fn read_meta<R: std::io::BufRead>(
             }
             Ok(Event::End(_)) => {
                 if depth == 0 {
+                    make_keys_unique(
+                        &mut meta.custom_data,
+                        NameKind::Plain,
+                        replaced_data_keys,
+                        |item| &mut item.key,
+                    );
                     return Ok(meta);
                 }
                 depth -= 1;
@@ -1750,20 +2184,24 @@ fn read_one_custom_icon<R: std::io::BufRead>(
 }
 
 /// Read a `<CustomData>` block — a flat list of `<Item>` children, each
-/// with a `<Key>`, `<Value>`, and optional `<LastModificationTime>`.
+/// with a `<Key>`, `<Value>`, and optional `<LastModificationTime>` —
+/// appending its items to `items`, so a second block for the same owner
+/// adds to the first rather than replacing it.
 ///
 /// Items without both a Key and Value are silently dropped; partial
 /// items round-trip to nothing rather than an opaque error because
 /// KeePass doesn't specify what writers should do when they see such a
 /// record.
+///
+/// Each item whose key had characters replaced is listed in `replaced`
+/// (by index in `items`) for the owner to pass to [`make_keys_unique`]
+/// once all its blocks are read.
 fn read_custom_data<R: std::io::BufRead>(
     reader: &mut Reader<R>,
     buf: &mut Vec<u8>,
-) -> Result<Vec<CustomDataItem>, XmlError> {
-    let mut out = Vec::new();
-    // Items whose key had characters replaced: see
-    // `make_replaced_keys_unique`.
-    let mut replaced_keys = Vec::new();
+    items: &mut Vec<CustomDataItem>,
+    replaced: &mut Vec<(usize, String)>,
+) -> Result<(), XmlError> {
     let mut depth: i32 = 0;
     loop {
         match reader.read_event_into(buf) {
@@ -1773,9 +2211,9 @@ fn read_custom_data<R: std::io::BufRead>(
                 if depth == 0 && name == "Item" {
                     if let Some((item, written)) = read_custom_data_item(reader, buf)? {
                         if let Some(written) = written {
-                            replaced_keys.push((out.len(), written));
+                            replaced.push((items.len(), written));
                         }
-                        out.push(item);
+                        items.push(item);
                     }
                     continue;
                 }
@@ -1783,8 +2221,7 @@ fn read_custom_data<R: std::io::BufRead>(
             }
             Ok(Event::End(_)) => {
                 if depth == 0 {
-                    make_replaced_keys_unique(&mut out, replaced_keys, |item| &mut item.key);
-                    return Ok(out);
+                    return Ok(());
                 }
                 depth -= 1;
             }
@@ -1829,6 +2266,15 @@ fn read_custom_data_item<R: std::io::BufRead>(
                     continue;
                 }
                 depth += 1;
+            }
+            // `<Value/>` is an empty value, as KeePassXC writes one (it
+            // clears a group's browser-integration restriction that
+            // way). Without this the item would be dropped as
+            // incomplete, and the next save would lose it for good.
+            Ok(Event::Empty(e)) if depth == 0 => {
+                if e.name().as_ref() == b"Value" {
+                    value = Some(String::new());
+                }
             }
             Ok(Event::End(_)) => {
                 if depth == 0 {
@@ -1916,11 +2362,22 @@ fn read_memory_protection<R: std::io::BufRead>(
 /// so that `binaries[ref_id]` works without off-by-N surprises — this
 /// matches how KeePass writers actually use the pool, which is always
 /// densely numbered from zero.
+///
+/// The attachments the pool decodes to, together with any `binaries`
+/// already holds (from an earlier `<Binaries>` block), may total at most
+/// `max_total` bytes ([`super::MAX_KDBX3_BINARY_POOL_BYTES`] outside
+/// tests); past that the decode fails with [`XmlError::InvalidValue`],
+/// before inflating any more.
 fn read_binaries_pool<R: std::io::BufRead>(
     reader: &mut Reader<R>,
     buf: &mut Vec<u8>,
     binaries: &mut Vec<Binary>,
+    max_total: usize,
 ) -> Result<(), XmlError> {
+    let mut remaining = binaries
+        .iter()
+        .try_fold(max_total, |left, b| left.checked_sub(b.data.len()))
+        .ok_or_else(|| binary_pool_too_large(max_total))?;
     let mut depth: i32 = 0;
     loop {
         match reader.read_event_into(buf) {
@@ -1930,7 +2387,8 @@ fn read_binaries_pool<R: std::io::BufRead>(
                 if depth == 0 && name == "Binary" {
                     let (id, compressed) = parse_binary_attributes(&e)?;
                     let text = read_text(reader, buf)?;
-                    let bin = decode_kdbx3_binary(&text, compressed)?;
+                    let bin = decode_kdbx3_binary(&text, compressed, remaining, max_total)?;
+                    remaining -= bin.data.len();
                     insert_binary_at(binaries, id, bin);
                     continue;
                 }
@@ -2031,22 +2489,50 @@ fn parse_binary_attributes(e: &BytesStart<'_>) -> Result<(u32, bool), XmlError> 
     Ok((id, compressed))
 }
 
-fn decode_kdbx3_binary(text: &str, compressed: bool) -> Result<Binary, XmlError> {
+/// The error for a KDBX3 pool whose attachments decode to more than
+/// `max_total` bytes in total.
+fn binary_pool_too_large(max_total: usize) -> XmlError {
+    XmlError::InvalidValue {
+        element: "Binaries",
+        detail: format!("attachments exceed the KDBX3 pool total of {max_total} bytes"),
+    }
+}
+
+/// Decode one KDBX3 pool payload, refusing it if it decodes to more than
+/// `max_len` bytes (what is left of the pool's `max_total`) or,
+/// compressed, if it inflates past the per-payload
+/// [`crate::crypto::compression::DEFAULT_LIMIT_BYTES`].
+fn decode_kdbx3_binary(
+    text: &str,
+    compressed: bool,
+    max_len: usize,
+    max_total: usize,
+) -> Result<Binary, XmlError> {
     let trimmed = text.trim();
     let raw = BASE64.decode(trimmed).map_err(|e| XmlError::InvalidValue {
         element: "Binary",
         detail: format!("payload is not valid base64: {e}"),
     })?;
     let data = if compressed {
-        crate::crypto::decompress(crate::format::CompressionFlags::Gzip, &raw).map_err(|e| {
-            XmlError::InvalidValue {
-                element: "Binary",
-                detail: format!("compressed payload failed to decompress: {e}"),
-            }
-        })?
+        let limit = max_len.min(crate::crypto::compression::DEFAULT_LIMIT_BYTES);
+        crate::crypto::decompress_with_limit(crate::format::CompressionFlags::Gzip, &raw, limit)
+            .map_err(|e| match e {
+                CompressionError::OutputTooLarge { .. }
+                    if max_len < crate::crypto::compression::DEFAULT_LIMIT_BYTES =>
+                {
+                    binary_pool_too_large(max_total)
+                }
+                e => XmlError::InvalidValue {
+                    element: "Binary",
+                    detail: format!("compressed payload failed to decompress: {e}"),
+                },
+            })?
     } else {
         raw
     };
+    if data.len() > max_len {
+        return Err(binary_pool_too_large(max_total));
+    }
     Ok(Binary {
         data,
         protected: false,
@@ -2474,11 +2960,113 @@ mod tests {
     }
 
     #[test]
+    fn xml_past_the_size_limit_is_refused_but_the_attachment_pool_is_not_counted() {
+        let pool = format!(
+            r#"<Binaries><Binary ID="0">{}</Binary></Binaries>"#,
+            BASE64.encode([0u8; 300])
+        );
+        let doc = |meta_body: &str, group_name: &str| {
+            format!(
+                r"<KeePassFile><Meta>{meta_body}</Meta><Root><Group><UUID>AAAAAAAAAAAAAAAAAAAAAA==</UUID><Name>{group_name}</Name></Group></Root></KeePassFile>"
+            )
+        };
+        let small = doc("", "R");
+        let limit = small.len() + 10;
+
+        check_xml_size(small.as_bytes(), limit).expect("under the limit");
+        // A pool far larger than the limit doesn't count against it.
+        check_xml_size(doc(&pool, "R").as_bytes(), limit).expect("the pool is not counted");
+
+        let big = doc(&pool, &"x".repeat(12));
+        let err = check_xml_size(big.as_bytes(), limit).unwrap_err();
+        assert!(
+            matches!(
+                err,
+                XmlError::InvalidValue {
+                    element: "KeePassFile",
+                    ..
+                }
+            ),
+            "expected the XML refused, got {err:?}"
+        );
+        // A `<Binaries>` anywhere but in `<KeePassFile><Meta>` counts.
+        let misplaced = doc("", &format!("R</Name>{pool}<Name>"));
+        assert!(check_xml_size(misplaced.as_bytes(), limit).is_err());
+    }
+
+    #[test]
+    fn a_repeated_entry_or_group_uuid_is_replaced_by_one_derived_from_it() {
+        const SHARED: &str = "AAAAAAAAAAAAAAAAAAAAAQ==";
+        let shared = Uuid::from_u128(1);
+        let entry = |title: &str| {
+            format!(
+                "<Entry><UUID>{SHARED}</UUID><String><Key>Title</Key><Value>{title}</Value></String>\
+                 <History><Entry><UUID>{SHARED}</UUID></Entry></History></Entry>"
+            )
+        };
+        let group = |name: &str, body: &str| {
+            format!("<Group><UUID>{SHARED}</UUID><Name>{name}</Name>{body}</Group>")
+        };
+        let first_derived = derived_id(REPEATED_ENTRY_ID_DOMAIN, shared, 1);
+        // An entry the file wrote, later in tree order, with the UUID a
+        // repeat would derive first keeps it; the repeat skips it.
+        let squatter = format!(
+            "<Entry><UUID>{}</UUID><String><Key>Title</Key><Value>squatter</Value></String></Entry>",
+            BASE64.encode(first_derived.as_bytes())
+        );
+        let xml = format!(
+            "<KeePassFile><Meta/><Root><Group><UUID>AAAAAAAAAAAAAAAAAAAAAA==</UUID><Name>R</Name>{}{}{}{}{}</Group></Root></KeePassFile>",
+            entry("first"),
+            entry("second"),
+            entry("third"),
+            group("g1", &squatter),
+            group("g2", ""),
+        );
+        let vault = decode_vault(xml.as_bytes()).unwrap();
+        let ids: Vec<(String, Uuid)> = vault
+            .root
+            .iter_entries()
+            .map(|e| (e.title.clone(), e.id.0))
+            .collect();
+        assert_eq!(
+            ids,
+            [
+                ("first".to_owned(), shared),
+                (
+                    "second".to_owned(),
+                    derived_id(REPEATED_ENTRY_ID_DOMAIN, shared, 2)
+                ),
+                (
+                    "third".to_owned(),
+                    derived_id(REPEATED_ENTRY_ID_DOMAIN, shared, 3)
+                ),
+                ("squatter".to_owned(), first_derived),
+            ]
+        );
+        for entry in vault.root.iter_entries() {
+            assert!(entry.history.iter().all(|h| h.id == entry.id));
+        }
+        assert_eq!(first_derived.get_version(), Some(uuid::Version::Custom));
+        assert_eq!(first_derived.get_variant(), uuid::Variant::RFC4122);
+
+        let group_ids: Vec<Uuid> = vault.root.groups.iter().map(|g| g.id.0).collect();
+        assert_eq!(
+            group_ids,
+            [shared, derived_id(REPEATED_GROUP_ID_DOMAIN, shared, 1)]
+        );
+
+        // Every reader derives the same UUIDs, and a save keeps them.
+        assert_eq!(decode_vault(xml.as_bytes()).unwrap(), vault);
+        let reread = decode_vault(&crate::xml::encode_vault(&vault).unwrap()).unwrap();
+        assert_eq!(reread, vault);
+    }
+
+    #[test]
     fn rejects_deeply_nested_groups() {
         // Build a payload nesting <Group>…</Group> well past MAX_GROUP_DEPTH.
         // Without the depth guard this would recurse on the stack until
         // it either overflowed or merely chewed unbounded RAM.
-        let depth = (MAX_GROUP_DEPTH as usize) + 16;
+        let depth = (crate::xml::MAX_GROUP_DEPTH as usize) + 16;
         let mut xml =
             String::from(r#"<?xml version="1.0" encoding="UTF-8"?><KeePassFile><Meta/><Root>"#);
         for _ in 0..depth {
@@ -2592,6 +3180,31 @@ mod tests {
     /// A replaced key is never a standard field name, so its value never
     /// lands in a standard field.
     #[test]
+    fn a_surrogate_pair_written_as_two_references_reads_as_its_character() {
+        let entry = decode_entry(
+            "<String><Key>&#xD83D;&#xDE00;</Key><Value>a&#xD83D;&#xDE00;b</Value></String>",
+        );
+        assert_eq!(fields(&entry), pairs(&[("\u{1F600}", "a\u{1F600}b")]));
+    }
+
+    #[test]
+    fn a_reference_naming_no_character_is_dropped_from_a_value_and_replaced_in_a_key() {
+        // A lone high or low surrogate, a high one followed by text, and a
+        // number past U+10FFFF.
+        let entry = decode_entry(
+            "<String><Key>a&#xD83D;b&#xDE00;c&#xD83D;</Key><Value>a&#xD83D;b&#xDE00;c&#x110000;d</Value></String>\
+             <String><Key>&#x110000;</Key><Value>&#xDE00;&#xD83D;</Value></String>",
+        );
+        assert_eq!(
+            fields(&entry),
+            pairs(&[
+                (&format!("a{FFFD}b{FFFD}c{FFFD}"), "abcd"),
+                (&FFFD.to_string(), ""),
+            ])
+        );
+    }
+
+    #[test]
     fn a_replaced_key_never_becomes_a_standard_field_name() {
         use std::fmt::Write as _;
         const STANDARD: [&str; 5] = ["Title", "UserName", "Password", "URL", "Notes"];
@@ -2693,6 +3306,88 @@ mod tests {
     /// Custom data keys on the database, a group and an entry get the same
     /// replacement and numbering, each owner's items a collection of their
     /// own.
+    #[test]
+    fn equal_legal_keys_are_numbered_and_a_legal_numbered_name_keeps_its_name() {
+        let entry = decode_entry(
+            "<String><Key>A</Key><Value>first</Value></String>\
+             <String><Key>A</Key><Value>second</Value></String>\
+             <String><Key>A&#x1;</Key><Value>replaced</Value></String>\
+             <String><Key>A</Key><Value>third</Value></String>\
+             <String><Key>A (2)</Key><Value>legal</Value></String>",
+        );
+        assert_eq!(
+            fields(&entry),
+            pairs(&[
+                ("A", "first"),
+                ("A (3)", "second"),
+                ("A\u{FFFD}", "replaced"),
+                ("A (4)", "third"),
+                ("A (2)", "legal"),
+            ])
+        );
+    }
+
+    #[test]
+    fn equal_keys_in_a_history_snapshot_are_numbered_and_the_vault_saves_unchanged() {
+        let strings = "<String><Key>A</Key><Value>1</Value></String>\
+                       <String><Key>A</Key><Value>2</Value></String>";
+        let entry = decode_entry(&format!(
+            "{strings}<History><Entry><UUID>AAAAAAAAAAAAAAAAAAAAAQ==</UUID>{strings}</Entry></History>"
+        ));
+        let expected = pairs(&[("A", "1"), ("A (2)", "2")]);
+        assert_eq!(fields(&entry), expected);
+        assert_eq!(fields(&entry.history[0]), expected);
+
+        let vault = decode_vault(
+            doc_with_entry(&format!("<UUID>AAAAAAAAAAAAAAAAAAAAAQ==</UUID>{strings}")).as_bytes(),
+        )
+        .unwrap();
+        let reread = decode_vault(&crate::xml::encode_vault(&vault).unwrap()).unwrap();
+        assert_eq!(reread.root.entries, vault.root.entries);
+    }
+
+    #[test]
+    fn a_second_custom_data_block_adds_to_the_first_with_unique_keys() {
+        let block = |value: &str| {
+            format!(
+                "<CustomData><Item><Key>k</Key><Value>{value}</Value></Item>\
+                 <Item><Key>k&#x1;</Key><Value>{value}-replaced</Value></Item></CustomData>"
+            )
+        };
+        let data = format!("{}{}", block("one"), block("two"));
+        let xml = format!(
+            "<KeePassFile><Meta><Generator>G</Generator>{data}</Meta><Root><Group>\
+             <UUID>AAAAAAAAAAAAAAAAAAAAAA==</UUID><Name>R</Name>{data}\
+             <Entry><UUID>AAAAAAAAAAAAAAAAAAAAAQ==</UUID>{data}</Entry>\
+             </Group></Root></KeePassFile>"
+        );
+        let vault = decode_vault(xml.as_bytes()).expect("decode");
+        let expected = pairs(&[
+            ("k", "one"),
+            ("k\u{FFFD}", "one-replaced"),
+            ("k (2)", "two"),
+            ("k\u{FFFD} (2)", "two-replaced"),
+        ]);
+        assert_eq!(items(&vault.meta.custom_data), expected);
+        assert_eq!(items(&vault.root.custom_data), expected);
+        assert_eq!(items(&vault.root.entries[0].custom_data), expected);
+    }
+
+    #[test]
+    fn equal_attachment_names_on_one_entry_are_numbered() {
+        let entry = decode_entry(
+            "<Binary><Key>a.txt</Key><Value Ref=\"0\"/></Binary>\
+             <Binary><Key>a.txt</Key><Value Ref=\"1\"/></Binary>\
+             <Binary><Key>b.txt</Key><Value Ref=\"2\"/></Binary>",
+        );
+        let names: Vec<(&str, u32)> = entry
+            .attachments
+            .iter()
+            .map(|a| (a.name.as_str(), a.ref_id))
+            .collect();
+        assert_eq!(names, [("a.txt", 0), ("a (2).txt", 1), ("b.txt", 2)]);
+    }
+
     #[test]
     fn custom_data_keys_are_replaced_and_numbered_per_owner() {
         let data = "<CustomData>\
@@ -2888,6 +3583,64 @@ mod tests {
     /// element. Captured as unknown, the stub was written again after the
     /// typed element once the field had a value, so the saved file held
     /// two of it and a last-wins reader saw the empty one.
+    #[test]
+    fn captured_unknown_xml_leaves_out_characters_xml_does_not_allow() {
+        let xml = "<KeePassFile><Meta><Generator>G</Generator>\
+            <Ext a=\"x\u{1}&#x2;y&#x263A;\">t\u{1}&#xB;&amp;&#xD83D;&#xDE00;&#xDE00;&#x110000;&#xD;\u{FFFF}u\
+            <![CDATA[c\u{2}d]]><!--n\u{3}o--><In b=\"\u{4}\"/></Ext>\
+            <Flag v=\"&#x5;\"/></Meta>\
+            <Root><Group><UUID>AAAAAAAAAAAAAAAAAAAAAA==</UUID><Name>R</Name></Group></Root></KeePassFile>";
+        let once = decode_vault(xml.as_bytes()).expect("the file opens");
+        let raw = |tag: &str| {
+            let el = once
+                .meta
+                .unknown_xml
+                .iter()
+                .find(|u| u.tag == tag)
+                .expect(tag);
+            String::from_utf8(el.raw_xml.clone()).expect("utf8")
+        };
+        assert_eq!(
+            raw("Ext"),
+            "<Ext a=\"xy&#x263A;\">t&amp;&#x1F600;&#xD;u<![CDATA[cd]]><!--no--><In b=\"\"/></Ext>"
+        );
+        assert_eq!(raw("Flag"), "<Flag v=\"\"/>");
+        let bytes = crate::xml::encoder::encode_vault(&once).expect("encode");
+        assert!(
+            std::str::from_utf8(&bytes)
+                .unwrap()
+                .chars()
+                .all(crate::model::is_kdbx_text_char),
+            "the saved XML holds no character XML forbids"
+        );
+        let twice = decode_vault(&bytes).expect("re-decode");
+        assert_eq!(twice.meta.unknown_xml, once.meta.unknown_xml);
+    }
+
+    #[test]
+    fn a_cleaned_attribute_holding_a_double_quote_saves_a_file_that_opens() {
+        let xml = "<KeePassFile><Meta><Generator>G</Generator>\
+            <Ext a='x\"&#x1;y' b='&bad\u{1};'/><Box c='p\"&#x2;q'>t</Box></Meta>\
+            <Root><Group><UUID>AAAAAAAAAAAAAAAAAAAAAA==</UUID><Name>R</Name></Group></Root></KeePassFile>";
+        let once = decode_vault(xml.as_bytes()).expect("the file opens");
+        let bytes = crate::xml::encoder::encode_vault(&once).expect("encode");
+        let twice = decode_vault(&bytes).expect("the saved file opens");
+        assert_eq!(twice.meta.unknown_xml, once.meta.unknown_xml);
+        let raw: Vec<String> = once
+            .meta
+            .unknown_xml
+            .iter()
+            .map(|u| String::from_utf8(u.raw_xml.clone()).expect("utf8"))
+            .collect();
+        assert_eq!(
+            raw,
+            [
+                "<Ext a=\"x&quot;y\" b=\"&bad;\"/>",
+                "<Box c=\"p&quot;q\">t</Box>",
+            ]
+        );
+    }
+
     #[test]
     fn self_closing_singleton_typed_children_are_not_captured_as_unknown() {
         let xml = br"<KeePassFile>
@@ -3264,43 +4017,86 @@ mod tests {
         assert_eq!(entry.password, "correct horse battery staple");
     }
 
-    /// A standard field stored protected is read as a save and reopen
-    /// would give it (the encoder writes it plain); the password keeps
-    /// every character.
+    /// The four standard fields other than Password, as `<String>` keys.
+    const PLAIN_WRITTEN_FIELDS: [&str; 4] = ["Title", "UserName", "URL", "Notes"];
+
+    /// One `<String>` whose value is stored protected under `cipher`,
+    /// advancing it as a reader will.
+    fn protected_string(cipher: &mut InnerStreamCipher, key: &str, plain: &str) -> String {
+        let mut bytes = plain.as_bytes().to_vec();
+        cipher.process(&mut bytes);
+        format!(
+            r#"<String><Key>{key}</Key><Value Protected="True">{}</Value></String>"#,
+            BASE64.encode(bytes)
+        )
+    }
+
+    /// Every standard field and one custom field stored protected, in a
+    /// live entry and in its history snapshot, as KeePass writes them
+    /// with all of its memory-protection settings on. A standard field
+    /// other than Password is read as a save and reopen would give it
+    /// (the encoder writes it plain); the password and a protected custom
+    /// field keep every character.
     #[test]
-    fn protected_standard_fields_read_back_as_written_plain() {
-        let key = b"inner-stream-key-arbitrary-len".to_vec();
+    fn protected_standard_fields_read_as_written_plain_and_round_trip() {
+        // A line break a reader normalises, and a character XML can't
+        // hold as text but a protected value can.
         let raw = "l1\r\n\u{B}l2";
-        let mut stream = [0u8; 64];
-        InnerStreamCipher::new(InnerStreamAlgorithm::ChaCha20, &key)
-            .unwrap()
-            .process(&mut stream);
-        let (notes_ks, rest) = stream.split_at_mut(raw.len());
-        let notes_b64 = encrypt(raw.as_bytes(), notes_ks);
-        let password_b64 = encrypt(raw.as_bytes(), &mut rest[..raw.len()]);
+        let cleaned = "l1\nl2";
+        // 32 bytes, as Salsa20 needs; ChaCha20 takes any length.
+        let key = [7u8; 32];
+        // Salsa20 is the KDBX3 inner stream, ChaCha20 the KDBX4 one.
+        for algorithm in [
+            InnerStreamAlgorithm::Salsa20,
+            InnerStreamAlgorithm::ChaCha20,
+        ] {
+            let new_cipher = || InnerStreamCipher::new(algorithm, &key).unwrap();
+            let mut writer = new_cipher();
+            let mut strings = || {
+                PLAIN_WRITTEN_FIELDS
+                    .iter()
+                    .chain(&["Password", "Secret"])
+                    .map(|field| protected_string(&mut writer, field, raw))
+                    .collect::<String>()
+            };
+            let live = strings();
+            let snapshot = strings();
+            let xml = doc_with_entry(&format!(
+                "<UUID>AAAAAAAAAAAAAAAAAAAAAQ==</UUID>{live}\
+                 <History><Entry><UUID>AAAAAAAAAAAAAAAAAAAAAQ==</UUID>{snapshot}</Entry></History>"
+            ));
 
-        let xml = format!(
-            r#"<KeePassFile>
-  <Meta><Generator>T</Generator></Meta>
-  <Root>
-    <Group>
-      <UUID>AAAAAAAAAAAAAAAAAAAAAA==</UUID>
-      <Name>R</Name>
-      <Entry>
-        <UUID>AAAAAAAAAAAAAAAAAAAAAQ==</UUID>
-        <String><Key>Notes</Key><Value Protected="True">{notes_b64}</Value></String>
-        <String><Key>Password</Key><Value Protected="True">{password_b64}</Value></String>
-      </Entry>
-    </Group>
-  </Root>
-</KeePassFile>"#
-        );
+            let vault = decode_vault_with_cipher(xml.as_bytes(), &mut new_cipher()).unwrap();
+            let entry = &vault.root.entries[0];
+            for version in [entry, &entry.history[0]] {
+                let plain_written = [
+                    &version.title,
+                    &version.username,
+                    &version.url,
+                    &version.notes,
+                ];
+                assert!(
+                    plain_written.iter().all(|value| *value == cleaned),
+                    "{algorithm:?}"
+                );
+                // The password and a protected custom field are written
+                // protected again, so they keep every character.
+                assert_eq!(version.password, raw, "{algorithm:?}");
+                assert_eq!(
+                    version.custom_fields,
+                    [CustomField {
+                        key: "Secret".to_owned(),
+                        value: raw.to_owned(),
+                        protected: true,
+                    }],
+                    "{algorithm:?}"
+                );
+            }
 
-        let mut cipher = InnerStreamCipher::new(InnerStreamAlgorithm::ChaCha20, &key).unwrap();
-        let vault = decode_vault_with_cipher(xml.as_bytes(), &mut cipher).unwrap();
-        let entry = vault.iter_entries().next().unwrap();
-        assert_eq!(entry.notes, "l1\nl2");
-        assert_eq!(entry.password, raw);
+            let saved = crate::xml::encode_vault_with_cipher(&vault, &mut new_cipher()).unwrap();
+            let reread = decode_vault_with_cipher(&saved, &mut new_cipher()).unwrap();
+            assert_eq!(reread, vault, "{algorithm:?}");
+        }
     }
 
     #[test]
@@ -4226,6 +5022,67 @@ mod tests {
         assert_eq!(vault.binaries[1].data, b"world");
     }
 
+    /// Read one `<Binaries>` block into `pool`, allowing `max_total`
+    /// bytes in all.
+    fn read_pool_snippet(
+        binaries_xml: &str,
+        pool: &mut Vec<Binary>,
+        max_total: usize,
+    ) -> Result<(), XmlError> {
+        let mut reader = Reader::from_reader(binaries_xml.as_bytes());
+        let mut buf = Vec::new();
+        assert!(matches!(
+            reader.read_event_into(&mut buf),
+            Ok(Event::Start(_))
+        ));
+        buf.clear();
+        read_binaries_pool(&mut reader, &mut buf, pool, max_total)
+    }
+
+    #[test]
+    fn kdbx3_binaries_pool_total_is_limited_across_entries_and_blocks() {
+        const TOTAL: usize = 10;
+        let four = BASE64.encode(gzip(b"1234"));
+        let two_entries = format!(
+            r#"<Binaries><Binary ID="0" Compressed="True">{four}</Binary><Binary ID="1" Compressed="True">{four}</Binary></Binaries>"#
+        );
+        let mut pool = Vec::new();
+        read_pool_snippet(&two_entries, &mut pool, TOTAL).expect("8 of 10 bytes fits");
+
+        // Each entry is within the limit on its own; the second block's
+        // first entry takes the total past it. The total counts what the
+        // pool already holds, so a second block can't start afresh.
+        let one_more =
+            format!(r#"<Binaries><Binary ID="2" Compressed="True">{four}</Binary></Binaries>"#);
+        let err = read_pool_snippet(&one_more, &mut pool, TOTAL).unwrap_err();
+        assert!(
+            matches!(
+                err,
+                XmlError::InvalidValue {
+                    element: "Binaries",
+                    ..
+                }
+            ),
+            "expected the pool total refused, got {err:?}"
+        );
+
+        // Uncompressed entries count too.
+        let plain = BASE64.encode(b"12345678901");
+        let err = read_pool_snippet(
+            &format!(r#"<Binaries><Binary ID="0">{plain}</Binary></Binaries>"#),
+            &mut Vec::new(),
+            TOTAL,
+        )
+        .unwrap_err();
+        assert!(matches!(
+            err,
+            XmlError::InvalidValue {
+                element: "Binaries",
+                ..
+            }
+        ));
+    }
+
     #[test]
     fn kdbx3_binaries_pool_handles_sparse_ids() {
         let xml = br#"<KeePassFile>
@@ -4577,6 +5434,21 @@ mod tests {
         assert_eq!(vault.meta.custom_data[1].key, "plugin.example.flag");
         assert_eq!(vault.meta.custom_data[1].value, "true");
         assert_eq!(vault.meta.custom_data[1].last_modified, None);
+    }
+
+    #[test]
+    fn a_self_closing_custom_data_value_reads_as_empty_and_round_trips() {
+        let group = r"<Group><UUID>AAAAAAAAAAAAAAAAAAAAAA==</UUID><Name>R</Name>
+            <CustomData><Item><Key>KPXC_BROWSER_HIDE_ENTRY</Key><Value/></Item></CustomData>
+            </Group>";
+        let xml = format!("<KeePassFile><Meta/><Root>{group}</Root></KeePassFile>");
+        let vault = decode_vault(xml.as_bytes()).unwrap();
+        assert_eq!(
+            items(&vault.root.custom_data),
+            pairs(&[("KPXC_BROWSER_HIDE_ENTRY", "")])
+        );
+        let reread = decode_vault(&crate::xml::encode_vault(&vault).unwrap()).unwrap();
+        assert_eq!(reread.root.custom_data, vault.root.custom_data);
     }
 
     #[test]

@@ -79,6 +79,16 @@ use tree::{
 /// `Resolution::default()` is the auto-apply incantation: when the
 /// outcome's `entry_conflicts` and `delete_edit_conflicts` buckets
 /// are empty, an empty resolution is sufficient.
+///
+/// An entry's history-tombstone, attachment-tombstone or tag-state list
+/// ([`crate::TOMBSTONE_CUSTOM_DATA_KEY`],
+/// [`crate::ATTACHMENT_TOMBSTONE_CUSTOM_DATA_KEY`],
+/// [`crate::TAG_STATE_CUSTOM_DATA_KEY`]) that doesn't parse on either
+/// side, corrupt or written by a newer version in a form this one can't
+/// read, doesn't fail the merge. It counts as empty, so what the other
+/// side's list removes is still removed, and that entry's list is left
+/// exactly as local held it: the union is not written over a list this
+/// version can't read.
 #[allow(clippy::too_many_lines)]
 pub fn apply_merge(
     local: &mut Vault,

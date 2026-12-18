@@ -20,6 +20,8 @@ use keepass_core::model::CustomDataItem;
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 
+use crate::tombstone::TombstoneReason;
+
 /// Read a JSON payload from the `<CustomData>` slot named `key`. Returns
 /// `T::default()` when the slot is absent — the common case for
 /// entries/vaults that never exercised the surface.
@@ -36,6 +38,68 @@ pub(crate) fn read_custom_data_slot<T: DeserializeOwned + Default>(
     match custom_data.iter().find(|i| i.key == key) {
         Some(item) => serde_json::from_str(&item.value),
         None => Ok(T::default()),
+    }
+}
+
+/// One `<CustomData>` slot as both sides of a merge (of an entry, or of
+/// the vault's Meta) hold it; see [`read_both_slots`].
+pub(crate) struct BothSlots<T> {
+    pub(crate) local: T,
+    pub(crate) remote: T,
+    /// Whether both sides' values parsed. A value that doesn't (corrupt,
+    /// or written by a newer version in a form this one can't read)
+    /// reads as empty in `local` or `remote`, and the merged result must
+    /// then keep local's slot as it was ([`keep_local_slot`]): writing a
+    /// union back would replace that value with the other side's.
+    pub(crate) parsed: bool,
+}
+
+/// Read the `<CustomData>` slot named `key` from both sides of a merge,
+/// as [`read_custom_data_slot`] does, without failing the merge
+/// over a value that doesn't parse.
+pub(crate) fn read_both_slots<T: DeserializeOwned + Default>(
+    local: &[CustomDataItem],
+    remote: &[CustomDataItem],
+    key: &str,
+) -> BothSlots<T> {
+    let local = read_custom_data_slot(local, key);
+    let remote = read_custom_data_slot(remote, key);
+    BothSlots {
+        parsed: local.is_ok() && remote.is_ok(),
+        local: local.unwrap_or_default(),
+        remote: remote.unwrap_or_default(),
+    }
+}
+
+/// Make `merged`'s slot named `key` exactly what `local` holds there
+/// (absent if `local` has none), for a merge in which a side's value
+/// didn't parse ([`BothSlots::parsed`]).
+pub(crate) fn keep_local_slot(
+    merged: &mut Vec<CustomDataItem>,
+    local: &[CustomDataItem],
+    key: &str,
+) {
+    merged.retain(|item| item.key != key);
+    merged.extend(local.iter().filter(|item| item.key == key).cloned());
+}
+
+/// Finish one slot of a merge: write `payload` (see
+/// [`write_custom_data_slot`]) as `merged`'s slot `key` when both sides'
+/// values parsed, else keep the slot as `local` holds it (see
+/// [`BothSlots::parsed`]). The merge-apply path is pure, so no
+/// `last_modified` is stamped.
+pub(crate) fn settle_slot<T: Serialize + ?Sized>(
+    merged: &mut Vec<CustomDataItem>,
+    local: &[CustomDataItem],
+    key: &str,
+    parsed: bool,
+    payload: &T,
+    payload_is_empty: bool,
+) {
+    if parsed {
+        write_custom_data_slot(merged, key, payload, payload_is_empty, None);
+    } else {
+        keep_local_slot(merged, local, key);
     }
 }
 
@@ -108,15 +172,28 @@ pub(crate) trait OrSetMember {
     fn origin(&self) -> Option<[u8; 32]>;
 }
 
+/// A tombstone record: an [`OrSetMember`] that says why it was issued.
+pub(crate) trait TombstoneMember: OrSetMember {
+    /// Why the record was issued.
+    fn reason(&self) -> TombstoneReason;
+}
+
 /// Earliest-issued-wins collision policy (history / attachment / tag
 /// tombstones): the earlier deletion event is the canonical one, so
 /// deletion-time provenance reflects when the user intent first
 /// occurred; an exact tie is broken by the lexicographically smaller
-/// `origin`. Returns `true` when `candidate` should displace `incumbent`.
-pub(crate) fn earliest_wins<T: OrSetMember>(candidate: &T, incumbent: &T) -> bool {
-    candidate.issued_at() < incumbent.issued_at()
-        || (candidate.issued_at() == incumbent.issued_at()
-            && candidate.origin() < incumbent.origin())
+/// `origin`, and then by the reason ([`TombstoneReason::tie_order`]):
+/// any specific reason over [`TombstoneReason::Other`], which is what a
+/// version that doesn't know a reason writes it back as, so one record
+/// held with the reason by one replica and as `Other` by another
+/// converges on the reason; and between two specific reasons, a fixed
+/// order every version agrees on. Returns `true` when `candidate` should
+/// displace `incumbent`.
+pub(crate) fn earliest_wins<T: TombstoneMember>(candidate: &T, incumbent: &T) -> bool {
+    (candidate.issued_at(), candidate.origin()) < (incumbent.issued_at(), incumbent.origin())
+        || ((candidate.issued_at(), candidate.origin())
+            == (incumbent.issued_at(), incumbent.origin())
+            && candidate.reason().tie_order() < incumbent.reason().tie_order())
 }
 
 /// Latest-issued-wins collision policy (conflict resolutions): the most

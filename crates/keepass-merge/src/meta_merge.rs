@@ -231,10 +231,15 @@ fn max_with_unlimited<T: Ord + Copy + From<i8>>(a: T, b: T) -> T {
 /// concrete `Some` always winning over `None` (a writer that set the
 /// timestamp positively recorded the edit). Output is sorted by key
 /// so the merge is deterministic.
+///
+/// The conflict-resolution list is set-unioned instead; when either
+/// side's list doesn't parse, local's (`a`'s) is kept exactly as it was
+/// (see [`crate::or_set::BothSlots::parsed`]).
 fn merge_meta_custom_data(a: &[CustomDataItem], b: &[CustomDataItem]) -> Vec<CustomDataItem> {
     use std::collections::HashMap;
 
-    use crate::conflict_resolution::CONFLICT_RESOLUTION_CUSTOM_DATA_KEY;
+    use crate::conflict_resolution::{CONFLICT_RESOLUTION_CUSTOM_DATA_KEY, ConflictResolution};
+    use crate::or_set::{BothSlots, read_both_slots, settle_slot};
 
     let mut by_key: HashMap<&str, &CustomDataItem> = HashMap::new();
     for item in a.iter().chain(b.iter()) {
@@ -267,12 +272,22 @@ fn merge_meta_custom_data(a: &[CustomDataItem], b: &[CustomDataItem]) -> Vec<Cus
     let mut out: Vec<CustomDataItem> = by_key.into_values().cloned().collect();
 
     // Set-union the conflict-resolution CRDT separately (skipped above).
-    // Parse failures degrade to empty — a corrupt value must not crash a
-    // merge; the unioned, re-serialised list overwrites it anyway.
-    let res_a = crate::conflict_resolution::parse_conflict_resolutions(a).unwrap_or_default();
-    let res_b = crate::conflict_resolution::parse_conflict_resolutions(b).unwrap_or_default();
-    let unioned = crate::conflict_resolution::union_conflict_resolutions(&res_a, &res_b);
-    crate::conflict_resolution::write_conflict_resolutions_to_custom_data(&mut out, &unioned, None);
+    // A list that doesn't parse reads as empty and doesn't fail the
+    // merge; local's list is then kept as it was.
+    let resolutions: BothSlots<Vec<ConflictResolution>> =
+        read_both_slots(a, b, CONFLICT_RESOLUTION_CUSTOM_DATA_KEY);
+    let unioned = crate::conflict_resolution::union_conflict_resolutions(
+        &resolutions.local,
+        &resolutions.remote,
+    );
+    settle_slot(
+        &mut out,
+        a,
+        CONFLICT_RESOLUTION_CUSTOM_DATA_KEY,
+        resolutions.parsed,
+        &unioned,
+        unioned.is_empty(),
+    );
 
     out.sort_by(|x, y| x.key.cmp(&y.key));
     out
@@ -299,6 +314,34 @@ mod tests {
 
     fn at(y: i32, m: u32, d: u32) -> DateTime<Utc> {
         Utc.with_ymd_and_hms(y, m, d, 0, 0, 0).unwrap()
+    }
+
+    #[test]
+    fn an_unreadable_conflict_resolution_list_is_kept_as_local_holds_it() {
+        use crate::conflict_resolution::{
+            CONFLICT_RESOLUTION_CUSTOM_DATA_KEY, ConflictKind, ConflictResolution,
+            add_conflict_resolution,
+        };
+        let unreadable = vec![CustomDataItem::new(
+            CONFLICT_RESOLUTION_CUSTOM_DATA_KEY.to_owned(),
+            "[{\"written by\": \"a newer version\"}]".to_owned(),
+            None,
+        )];
+        let mut readable = Vec::new();
+        add_conflict_resolution(
+            &mut readable,
+            &ConflictResolution::new(
+                uuid::Uuid::from_u128(1),
+                ConflictKind::Icon,
+                None,
+                at(2026, 5, 1),
+                None,
+            ),
+        )
+        .unwrap();
+        for (local, remote) in [(&unreadable, &readable), (&readable, &unreadable)] {
+            assert_eq!(&merge_meta_custom_data(local, remote), local);
+        }
     }
 
     fn fresh() -> Meta {

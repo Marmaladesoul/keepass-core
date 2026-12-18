@@ -26,7 +26,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::hash::entry_content_hash;
 use crate::or_set::{
-    OrSetMember, earliest_wins, read_custom_data_slot, union_by_key, write_custom_data_slot,
+    OrSetMember, TombstoneMember, earliest_wins, read_custom_data_slot, union_by_key,
+    write_custom_data_slot,
 };
 
 /// `<CustomData>` key under which the tombstone list lives on each entry.
@@ -50,7 +51,25 @@ pub enum TombstoneReason {
     /// `Meta::HistoryMaxItems` truncation evicted this record.
     QuotaTrim,
     /// Anything else — preserves forward-compat for future code paths.
+    ///
+    /// Also what a reason this version doesn't know (one a newer version
+    /// wrote) reads as, so the list holding it still parses and its
+    /// tombstones still apply. Such a reason is written back as `other`;
+    /// the merge never acts on the reason, only on `(mtime, hash)`.
+    #[serde(other)]
     Other,
+}
+
+impl TombstoneReason {
+    /// Orders reasons for breaking an exact tie between two records of
+    /// one deletion: specific reasons first, by their name as stored,
+    /// then [`Self::Other`]. Built from the stored name, so every version
+    /// that knows both reasons orders them alike, and one that knows only
+    /// one reads the other as `Other`, which sorts last.
+    pub(crate) fn tie_order(self) -> (bool, String) {
+        let name = serde_json::to_string(&self).expect("a reason serialises infallibly");
+        (self == Self::Other, name)
+    }
 }
 
 /// One tombstoned history record.
@@ -163,6 +182,12 @@ impl OrSetMember for HistoryTombstone {
     }
     fn origin(&self) -> Option<[u8; 32]> {
         self.by
+    }
+}
+
+impl TombstoneMember for HistoryTombstone {
+    fn reason(&self) -> TombstoneReason {
+        self.reason
     }
 }
 
@@ -577,6 +602,12 @@ impl OrSetMember for TagRemoval {
     }
 }
 
+impl TombstoneMember for TagRemoval {
+    fn reason(&self) -> TombstoneReason {
+        self.reason
+    }
+}
+
 /// Union two tag-state objects: set union over `remove`, earliest `at`
 /// wins on per-key collision via the shared [`earliest_wins`] policy.
 ///
@@ -738,6 +769,12 @@ impl OrSetMember for AttachmentTombstone {
     }
 }
 
+impl TombstoneMember for AttachmentTombstone {
+    fn reason(&self) -> TombstoneReason {
+        self.reason
+    }
+}
+
 /// Union two attachment-tombstone lists by `(filename, hash)`, keeping
 /// the earlier-`at` record on collision via the shared [`earliest_wins`]
 /// policy, sorted by `(filename, hash)` for a stable JSON representation.
@@ -845,6 +882,61 @@ mod tests {
 
     fn ts(year: i32, month: u32, day: u32) -> DateTime<Utc> {
         Utc.with_ymd_and_hms(year, month, day, 0, 0, 0).unwrap()
+    }
+
+    #[test]
+    fn a_tie_settles_on_one_reason_in_either_order() {
+        let history = |reason| HistoryTombstone {
+            mtime: Some(ts(2026, 1, 15)),
+            hash: fixed_hash(1),
+            at: ts(2026, 5, 24),
+            by: None,
+            reason,
+        };
+        let attachment = |reason| {
+            AttachmentTombstone::new("f", fixed_hash(1), ts(2026, 5, 24)).with_reason(reason)
+        };
+        let tags = |reason| TagState {
+            remove: BTreeMap::from([(
+                "t".to_owned(),
+                TagRemoval::new(ts(2026, 5, 24)).with_reason(reason),
+            )]),
+        };
+        // Between two specific reasons the one whose stored name sorts
+        // first (`conflict_cleanup` < `quota_trim`) wins.
+        for (winner, loser) in [
+            (TombstoneReason::QuotaTrim, TombstoneReason::Other),
+            (TombstoneReason::ConflictCleanup, TombstoneReason::QuotaTrim),
+        ] {
+            for (a, b) in [(winner, loser), (loser, winner)] {
+                let h = union_history_tombstones(&[history(a)], &[history(b)]);
+                assert_eq!(h[0].reason, winner);
+                let at = union_attachment_tombstones(&[attachment(a)], &[attachment(b)]);
+                assert_eq!(at[0].reason, winner);
+                let t = union_tag_states(&tags(a), &tags(b));
+                assert_eq!(t.remove["t"].reason, winner);
+            }
+        }
+    }
+
+    #[test]
+    fn a_reason_this_version_does_not_know_reads_as_other() {
+        let mut cd: Vec<CustomDataItem> = Vec::new();
+        let tombstones = vec![HistoryTombstone {
+            mtime: Some(ts(2026, 1, 15)),
+            hash: fixed_hash(0xab),
+            at: ts(2026, 5, 24),
+            by: None,
+            reason: TombstoneReason::UserDelete,
+        }];
+        write_tombstones_to_custom_data(&mut cd, &tombstones, None);
+        cd[0].value = cd[0].value.replace("user_delete", "a_future_reason");
+        let parsed = parse_tombstones(&cd).expect("an unknown reason still parses");
+        assert_eq!(parsed[0].reason, TombstoneReason::Other);
+        assert_eq!(
+            (parsed[0].mtime, parsed[0].hash),
+            (tombstones[0].mtime, tombstones[0].hash)
+        );
     }
 
     #[test]

@@ -334,11 +334,14 @@ const FIRST_DUPLICATE_NUMBER: u64 = 2;
 
 /// The names in one collection, handing out new ones that are unique in
 /// it: `"name"` if free, else the first free of `"name (2)"`,
-/// `"name (3)"`, ...
+/// `"name (3)"`, ... For a collection of file names the number goes
+/// before the extension instead (`"a (2).txt"`), so a numbered file
+/// keeps its type.
 ///
 /// One rule for every place that has to make a name unique within a
 /// collection, so they all number duplicates the same way.
 pub(crate) struct UniqueNames {
+    kind: NameKind,
     taken: HashSet<String>,
     /// Per base name, the number to try first: every lower one is taken.
     /// Names are only ever added, so this stays true, and it keeps
@@ -347,17 +350,30 @@ pub(crate) struct UniqueNames {
     next_number: HashMap<String, u64>,
 }
 
+/// What the names in a [`UniqueNames`] collection are, which decides
+/// where a number goes.
+#[derive(Clone, Copy)]
+pub(crate) enum NameKind {
+    /// A key or other plain name: the number goes at the end.
+    Plain,
+    /// A file name: the number goes before the extension (see
+    /// [`super::split_file_extension`]).
+    FileName,
+}
+
 impl UniqueNames {
-    /// A collection already holding `taken`.
-    pub(crate) fn new(taken: impl IntoIterator<Item = String>) -> Self {
+    /// A collection of `kind` names already holding `taken`.
+    pub(crate) fn new(kind: NameKind, taken: impl IntoIterator<Item = String>) -> Self {
         Self {
+            kind,
             taken: taken.into_iter().collect(),
             next_number: HashMap::new(),
         }
     }
 
     /// `base` if no name in the collection is `base`, else the first free
-    /// `"base (n)"` from n = 2; either way, now taken.
+    /// `"base (n)"` (`"stem (n).ext"` for file names) from n = 2; either
+    /// way, now taken.
     pub(crate) fn claim(&mut self, base: &str) -> String {
         if self.taken.insert(base.to_owned()) {
             return base.to_owned();
@@ -366,9 +382,13 @@ impl UniqueNames {
             .next_number
             .entry(base.to_owned())
             .or_insert(FIRST_DUPLICATE_NUMBER);
+        let (stem, extension) = match self.kind {
+            NameKind::Plain => (base, ""),
+            NameKind::FileName => super::split_file_extension(base),
+        };
         // Ends: the collection holds finitely many names.
         loop {
-            let candidate = format!("{base} ({number})");
+            let candidate = format!("{stem} ({number}){extension}");
             *number += 1;
             if self.taken.insert(candidate.clone()) {
                 return candidate;
@@ -517,18 +537,38 @@ mod tests {
 
     #[test]
     fn a_free_name_is_claimed_as_it_is() {
-        let mut names = UniqueNames::new(["B".to_owned()]);
+        let mut names = UniqueNames::new(NameKind::Plain, ["B".to_owned()]);
         assert_eq!(names.claim("A"), "A");
     }
 
     #[test]
     fn a_taken_name_is_numbered_from_two_skipping_taken_numbers() {
-        let mut names = UniqueNames::new(["A", "A (2)", "A (4)"].map(str::to_owned));
+        let mut names =
+            UniqueNames::new(NameKind::Plain, ["A", "A (2)", "A (4)"].map(str::to_owned));
         assert_eq!(names.claim("A"), "A (3)");
         assert_eq!(names.claim("A"), "A (5)");
         assert_eq!(names.claim("A (2)"), "A (2) (2)");
-        let mut names = UniqueNames::new([]);
+        let mut names = UniqueNames::new(NameKind::Plain, []);
         assert_eq!(names.claim("A"), "A");
         assert_eq!(names.claim("A"), "A (2)");
+        assert_eq!(names.claim("a.txt"), "a.txt");
+        assert_eq!(names.claim("a.txt"), "a.txt (2)");
+    }
+
+    #[test]
+    fn a_taken_file_name_is_numbered_before_its_extension() {
+        let mut names = UniqueNames::new(NameKind::FileName, ["a (2).txt".to_owned()]);
+        for (name, claimed) in [
+            ("a.txt", "a.txt"),
+            ("a.txt", "a (3).txt"),
+            ("a.tar.gz", "a.tar.gz"),
+            ("a.tar.gz", "a.tar (2).gz"),
+            ("README", "README"),
+            ("README", "README (2)"),
+            (".profile", ".profile"),
+            (".profile", ".profile (2)"),
+        ] {
+            assert_eq!(names.claim(name), claimed);
+        }
     }
 }

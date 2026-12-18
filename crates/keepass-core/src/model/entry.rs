@@ -303,6 +303,19 @@ impl Attachment {
     }
 }
 
+/// `name` split before its extension: `("a", ".txt")` for `"a.txt"`. The
+/// extension starts at the last `.`, unless that is the first character
+/// (a hidden file such as `".profile"`, which has none); a name without
+/// one splits as `(name, "")`. Lets a numbered or renamed copy of an
+/// attachment keep its file type (`"a (2).txt"`).
+#[must_use]
+pub fn split_file_extension(name: &str) -> (&str, &str) {
+    match name.rfind('.') {
+        Some(dot) if dot > 0 => name.split_at(dot),
+        _ => (name, ""),
+    }
+}
+
 /// One custom string field on an [`Entry`].
 #[derive(Clone, PartialEq, Eq)]
 #[non_exhaustive]

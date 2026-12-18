@@ -21,10 +21,13 @@ use crate::entry_merge::{AttachmentAutoResolution, Side};
 use crate::field_access::{copy_field, remove_field};
 use crate::hash::{entry_content_hash, sha256};
 use crate::history_merge::{Lineage, merge_histories};
+use crate::or_set::{BothSlots, read_both_slots, settle_slot};
 use crate::resolution::{AttachmentChoice, ConflictSide, DeleteEditChoice};
 use crate::time::{second_resolution, strictly_after};
 use crate::tombstone::{
-    parse_tombstones, tombstone_set, union_history_tombstones, write_tombstones_to_custom_data,
+    ATTACHMENT_TOMBSTONE_CUSTOM_DATA_KEY, AttachmentTombstone, HistoryTombstone,
+    TAG_STATE_CUSTOM_DATA_KEY, TOMBSTONE_CUSTOM_DATA_KEY, TagState, tombstone_set,
+    union_history_tombstones,
 };
 use crate::{MergeError, MergeOutcome, Resolution};
 
@@ -328,14 +331,16 @@ pub(super) fn apply_merged_tags(
         return;
     };
 
-    // Parse + union both sides' tag-state tombstones. Parse failures
-    // degrade silently to empty — a corrupt value mustn't crash the
-    // merge; the unioned-and-reserialised list overwrites it below.
-    let local_state =
-        crate::tombstone::parse_tag_state(&local_entry.custom_data).unwrap_or_default();
-    let remote_state =
-        crate::tombstone::parse_tag_state(&remote_entry.custom_data).unwrap_or_default();
-    let unioned = crate::tombstone::union_tag_states(&local_state, &remote_state);
+    // Parse + union both sides' tag-state tombstones. A state that
+    // doesn't parse reads as empty and doesn't fail the merge; the
+    // merged entry then keeps local's as it was (see
+    // `BothSlots::parsed`).
+    let states: BothSlots<TagState> = read_both_slots(
+        &local_entry.custom_data,
+        &remote_entry.custom_data,
+        TAG_STATE_CUSTOM_DATA_KEY,
+    );
+    let unioned = crate::tombstone::union_tag_states(&states.local, &states.remote);
 
     let local_set: std::collections::BTreeSet<&str> =
         local_entry.tags.iter().map(String::as_str).collect();
@@ -372,9 +377,15 @@ pub(super) fn apply_merged_tags(
     merged.tags = filtered;
 
     // Persist the unioned tag-state so the tombstones propagate to
-    // peers on the next sync round. `None` for last_modified — apply
-    // is pure.
-    crate::tombstone::write_tag_state_to_custom_data(&mut merged.custom_data, &unioned, None);
+    // peers on the next sync round.
+    settle_slot(
+        &mut merged.custom_data,
+        &local_entry.custom_data,
+        TAG_STATE_CUSTOM_DATA_KEY,
+        states.parsed,
+        &unioned,
+        unioned.is_empty(),
+    );
 }
 
 /// Run the `keys.attachment_tombstones.v1` filter pass on top of the
@@ -396,14 +407,18 @@ pub(super) fn apply_attachment_tombstones(
     remap: &BinaryPoolRemap<'_>,
 ) {
     let binaries = remap.local_binaries();
-    let local_ts =
-        crate::tombstone::parse_attachment_tombstones(&local_entry.custom_data).unwrap_or_default();
-    let remote_ts = crate::tombstone::parse_attachment_tombstones(&remote_entry.custom_data)
-        .unwrap_or_default();
-    if local_ts.is_empty() && remote_ts.is_empty() {
+    let tombstones: BothSlots<Vec<AttachmentTombstone>> = read_both_slots(
+        &local_entry.custom_data,
+        &remote_entry.custom_data,
+        ATTACHMENT_TOMBSTONE_CUSTOM_DATA_KEY,
+    );
+    // Nothing to filter or write; but a list that didn't parse still
+    // has local's slot kept below.
+    if tombstones.parsed && tombstones.local.is_empty() && tombstones.remote.is_empty() {
         return;
     }
-    let unioned = crate::tombstone::union_attachment_tombstones(&local_ts, &remote_ts);
+    let unioned =
+        crate::tombstone::union_attachment_tombstones(&tombstones.local, &tombstones.remote);
     let lookup: std::collections::HashMap<
         (String, [u8; 32]),
         &crate::tombstone::AttachmentTombstone,
@@ -458,10 +473,13 @@ pub(super) fn apply_attachment_tombstones(
         strictly_after(latest_add, rm.at)
     });
 
-    crate::tombstone::write_attachment_tombstones_to_custom_data(
+    settle_slot(
         &mut merged.custom_data,
+        &local_entry.custom_data,
+        ATTACHMENT_TOMBSTONE_CUSTOM_DATA_KEY,
+        tombstones.parsed,
         &unioned,
-        None,
+        unioned.is_empty(),
     );
 }
 
@@ -564,11 +582,14 @@ pub(super) fn build_resolved_entry(
     // view of it for hashing + history dedup.
     let local_binaries: &[Binary] = remap.local_binaries();
     // Union the two sides' history tombstones — same shape as
-    // `build_merged_entry` in tree.rs; parse failures degrade
-    // silently to empty.
-    let local_ts = parse_tombstones(&conflict.local.custom_data).unwrap_or_default();
-    let remote_ts = parse_tombstones(&conflict.remote.custom_data).unwrap_or_default();
-    let unioned_ts = union_history_tombstones(&local_ts, &remote_ts);
+    // `build_merged_entry` in tree.rs: a list that doesn't parse reads
+    // as empty, and the merged entry then keeps local's list as it was.
+    let tombstones: BothSlots<Vec<HistoryTombstone>> = read_both_slots(
+        &conflict.local.custom_data,
+        &conflict.remote.custom_data,
+        TOMBSTONE_CUSTOM_DATA_KEY,
+    );
+    let unioned_ts = union_history_tombstones(&tombstones.local, &tombstones.remote);
     let ts_set = tombstone_set(&unioned_ts);
     let mut combined = merge_histories(
         Lineage {
@@ -618,7 +639,14 @@ pub(super) fn build_resolved_entry(
         }
     }
     merged.history = combined;
-    write_tombstones_to_custom_data(&mut merged.custom_data, &unioned_ts, None);
+    settle_slot(
+        &mut merged.custom_data,
+        &conflict.local.custom_data,
+        TOMBSTONE_CUSTOM_DATA_KEY,
+        tombstones.parsed,
+        &unioned_ts,
+        unioned_ts.is_empty(),
+    );
     merged
 }
 
@@ -771,10 +799,7 @@ pub(super) fn pick_rename(
     if let Some(n) = override_name {
         return n.to_owned();
     }
-    let (stem, ext) = match original.rfind('.') {
-        Some(dot) if dot > 0 => (&original[..dot], &original[dot..]),
-        _ => (original, ""),
-    };
+    let (stem, ext) = keepass_core::model::split_file_extension(original);
     let mut candidate = format!("{stem} (remote){ext}");
     let mut counter: u32 = 2;
     while existing.iter().any(|a| a.name == candidate) {

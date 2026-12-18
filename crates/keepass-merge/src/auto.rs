@@ -114,6 +114,9 @@ pub fn apply_merge_park_conflicts(
     // Resolution records (1c): a conflict covered by an authoritative
     // resolution is *adopted* (converges to the resolving side) instead of
     // held. Read both Metas; the per-facet decision is in `facet_decision`.
+    // A list that doesn't parse counts as no resolutions: its conflicts
+    // are held with local kept, the safe side, and the merge keeps that
+    // list as it was.
     let local_res = parse_conflict_resolutions(&local.meta.custom_data).unwrap_or_default();
     let remote_res = parse_conflict_resolutions(&remote.meta.custom_data).unwrap_or_default();
 
