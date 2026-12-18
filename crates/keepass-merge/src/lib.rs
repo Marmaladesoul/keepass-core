@@ -54,7 +54,7 @@ pub use crate::events::MergeEvent;
 pub use crate::merge::merge;
 pub use crate::meta_merge::merge_meta_scalars;
 pub use crate::outcome::MergeOutcome;
-pub use crate::prune::prune_history_with_tombstones;
+pub use crate::prune::{drain_history_over_budget, prune_history_with_tombstones};
 pub use crate::resolution::{AttachmentChoice, ConflictSide, DeleteEditChoice, Resolution};
 pub use crate::tombstone::{
     ATTACHMENT_TOMBSTONE_CUSTOM_DATA_KEY, AttachmentTombstone, HistoryTombstone,
