@@ -359,8 +359,10 @@ const REPEATED_GROUP_ID_DOMAIN: &[u8] = b"keepass-core repeated group UUID";
 /// history snapshots, which carry their entry's UUID, take the new one
 /// too. References elsewhere in the file (the recycle bin, a group's
 /// last top visible entry, a previous parent group) keep pointing at the
-/// first holder. Entries and groups are separate: an entry and a group
-/// may share a UUID.
+/// first holder. So when a repeated group shares the recycle bin's UUID,
+/// `recycle_bin_uuid` still names the first holder, and the repeat's
+/// entries read as live, not recycled. Entries and groups are separate:
+/// an entry and a group may share a UUID.
 fn give_repeated_ids_new_ids(root: &mut Group) {
     let mut entry_ids = RepeatedIds::new(REPEATED_ENTRY_ID_DOMAIN);
     let mut group_ids = RepeatedIds::new(REPEATED_GROUP_ID_DOMAIN);
@@ -2515,7 +2517,9 @@ fn decode_kdbx3_binary(
         let limit = max_len.min(crate::crypto::compression::DEFAULT_LIMIT_BYTES);
         crate::crypto::decompress_with_limit(crate::format::CompressionFlags::Gzip, &raw, limit)
             .map_err(|e| match e {
-                CompressionError::OutputTooLarge { .. } if limit == max_len => {
+                CompressionError::OutputTooLarge { .. }
+                    if max_len < crate::crypto::compression::DEFAULT_LIMIT_BYTES =>
+                {
                     binary_pool_too_large(max_total)
                 }
                 e => XmlError::InvalidValue {

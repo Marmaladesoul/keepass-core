@@ -81,7 +81,9 @@ pub(crate) const MAX_XML_BYTES: usize = 256 * 1024 * 1024;
 /// well past any real KeePass hierarchy and leaves comfortable headroom
 /// on every supported platform's default stack. The encoder refuses a
 /// deeper tree, so it never writes a file the decoder would refuse.
-pub(crate) const MAX_GROUP_DEPTH: u32 = 64;
+/// Public so code that rearranges a vault's groups can keep it within
+/// what can be saved.
+pub const MAX_GROUP_DEPTH: u32 = 64;
 
 // ---------------------------------------------------------------------------
 // Entity-reference resolution (quick-xml v0.38+ migration)
