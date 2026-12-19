@@ -576,3 +576,60 @@ fn a_remote_only_top_level_group_goes_to_local_top_level_when_remote_root_reuses
     merge_into(&mut local, &remote);
     assert_eq!(local.root.group_parent(new), Some(local.root.id));
 }
+
+#[test]
+fn entries_at_remote_top_level_go_to_local_top_level_when_remote_root_reuses_a_local_uuid() {
+    // Remote's root carries the UUID of a group local holds beneath its
+    // own root. Every entry remote places at its top level belongs at
+    // local's top level, not under that local group: one only remote
+    // has, one remote moved there later than local placed it, and one
+    // local deleted before remote edited it (restored, edit wins).
+    let other = GroupId(Uuid::from_u128(0x20));
+    let (added, moved, restored) = (0x71, 0x72, 0x73);
+    let t1 = ts(2026, 1, 1, 0, 1, 0);
+    let t2 = ts(2026, 1, 1, 0, 2, 0);
+    let mut local = Vault::empty(GroupId(Uuid::from_u128(0xA)));
+    let local_other = group_in(&mut local.root, 0x20, "Other");
+    group_times(local_other, t1);
+    entry_in(local_other, moved, "moved", t1, t1);
+    local
+        .deleted_objects
+        .push(keepass_core::model::DeletedObject::new(
+            Uuid::from_u128(restored),
+            Some(t1),
+        ));
+    let mut remote = Vault::empty(other);
+    entry_in(&mut remote.root, added, "added", t1, t1);
+    entry_in(&mut remote.root, moved, "moved", t1, t2);
+    entry_in(&mut remote.root, restored, "restored", t2, t2);
+    merge_into(&mut local, &remote);
+    for id in [added, moved, restored] {
+        assert_eq!(
+            local.root.entry_parent(EntryId(Uuid::from_u128(id))),
+            Some(local.root.id),
+            "entry {id:#x}"
+        );
+    }
+}
+
+#[test]
+fn entries_at_both_top_levels_stay_put_when_the_roots_differ() {
+    // The two vaults' roots have different UUIDs, and both hold the same
+    // entries at their top level; remote's location time for the first is
+    // later. Neither entry moved, so local's top level keeps its order.
+    let (first, second) = (0x71, 0x72);
+    let t1 = ts(2026, 1, 1, 0, 1, 0);
+    let t2 = ts(2026, 1, 1, 0, 2, 0);
+    let mut local = Vault::empty(GroupId(Uuid::from_u128(0xA)));
+    entry_in(&mut local.root, first, "first", t1, t1);
+    entry_in(&mut local.root, second, "second", t1, t1);
+    let mut remote = Vault::empty(GroupId(Uuid::from_u128(0xB)));
+    entry_in(&mut remote.root, first, "first", t1, t2);
+    entry_in(&mut remote.root, second, "second", t1, t1);
+    merge_into(&mut local, &remote);
+    let order: Vec<EntryId> = local.root.entries.iter().map(|e| e.id).collect();
+    assert_eq!(
+        order,
+        [first, second].map(|id| EntryId(Uuid::from_u128(id)))
+    );
+}

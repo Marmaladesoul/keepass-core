@@ -39,7 +39,7 @@
 
 use std::collections::HashMap;
 
-use keepass_core::model::{Entry, EntryId, Vault};
+use keepass_core::model::{Entry, EntryId, GroupId, Vault};
 
 use crate::binary_pool::BinaryPoolRemap;
 use crate::entry_merge::{AttachmentAutoResolution, Side};
@@ -63,6 +63,14 @@ use tree::{
     reconcile_entry_timestamps_recursive, reconcile_group_timestamps_recursive,
     union_history_tombstones_across_entries, union_tombstones,
 };
+
+/// The local group standing for remote's group `id`: the same group,
+/// except that remote's root stands for local's root, whose UUID may
+/// differ. Every pass that places a remote entry or group in local's
+/// tree resolves remote's parent through this.
+pub(crate) fn in_local(id: GroupId, remote_root: GroupId, local_root: GroupId) -> GroupId {
+    if id == remote_root { local_root } else { id }
+}
 
 /// Mutate `local` in place by applying `outcome` and `resolution`'s
 /// caller-driven choices.
@@ -219,7 +227,10 @@ pub fn apply_merge(
     }
 
     for new_entry in &outcome.added_on_disk {
-        let target_parent = remote.root.entry_parent(new_entry.id);
+        let target_parent = remote
+            .root
+            .entry_parent(new_entry.id)
+            .map(|gid| in_local(gid, remote.root.id, local_root.id));
         let mut to_insert = new_entry.clone();
         // `new_entry` originates from `remote`; its current-state and
         // every history snapshot's `Attachment::ref_id` references
