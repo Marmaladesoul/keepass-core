@@ -373,12 +373,12 @@ pub(super) fn take_later_group_metadata(local: &mut Group, remote: &Group) {
 /// missing location-change times on both sides, or a move that would
 /// nest groups too deep. They also differ where
 /// [`add_remote_only_groups`] put a group at the root for want of room
-/// under its remote parent and no move made room. A group one side deleted that the other
-/// moved a live group under comes back to hold it: the moved group is
-/// content under it, and a tombstoned group with surviving content
-/// stays. The group's edit time
-/// is the later of the two sides' (`remote_root` supplies remote's), since
-/// group times are only reconciled after `apply_merge` returns.
+/// under its remote parent and no move made room. A group one side
+/// deleted that the other moved a live group under comes back to hold
+/// it: the moved group is content under it, and a tombstoned group with
+/// surviving content stays. The group's edit time is the later of the
+/// two sides' (`remote_root` supplies remote's), since group times are
+/// only reconciled after `apply_merge` returns.
 pub(super) fn materialize_group_tombstones(
     root: &mut Group,
     tombstones: &mut Vec<DeletedObject>,
