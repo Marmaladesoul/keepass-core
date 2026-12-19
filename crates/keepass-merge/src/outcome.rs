@@ -86,7 +86,8 @@ pub struct MergeOutcome {
     pub(crate) per_entry: HashMap<EntryId, PerEntryPlan>,
     /// Crate-private sidecar: for symmetric edit-vs-delete entries
     /// (local deleted, remote edited), holds the remote-side entry
-    /// content and remote's parent-group id. Apply consumes both
+    /// content and its remote parent-group id, in local's terms (remote's
+    /// root stands for local's root). Apply consumes both
     /// when restoring the entry under the spec §4 "edit wins" rule:
     /// the entry content lands at the parent (or root if the parent
     /// isn't present locally). Asymmetric delete-vs-edit (the legacy

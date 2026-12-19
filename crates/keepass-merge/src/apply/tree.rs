@@ -22,6 +22,7 @@ use crate::tombstone::{
     union_history_tombstones,
 };
 
+use super::in_local;
 use super::resolution::apply_attachment_resolutions;
 use crate::field_access::copy_field;
 
@@ -74,7 +75,9 @@ pub(super) fn apply_group_tree(local: &mut Vault, remote: &Vault) {
 
 /// Reparent locally-existing entries whose remote-side owning group
 /// differs from local's and whose `location_changed` advanced on
-/// remote.
+/// remote. Remote's root stands for local's root, so when the two
+/// vaults' roots differ an entry at remote's top level belongs at
+/// local's.
 ///
 /// Same shape as `apply_concurrent_group_moves`: snapshot parents +
 /// `location_changed` before mutating, then for each entry on both
@@ -87,10 +90,11 @@ pub(super) fn apply_group_tree(local: &mut Vault, remote: &Vault) {
 /// No cycle check is needed for entries: entries can't contain other
 /// entries, so a move can't induce a tree-shape cycle.
 pub(super) fn apply_concurrent_entry_moves(local: &mut Vault, remote: &Vault) {
+    let (local_root, remote_root) = (local.root.id, remote.root.id);
     let remote_parents: HashMap<EntryId, GroupId> = remote
         .root
         .iter_entries_with_parent()
-        .map(|(e, p)| (e.id, p))
+        .map(|(e, p)| (e.id, in_local(p, remote_root, local_root)))
         .collect();
     let local_parents: HashMap<EntryId, GroupId> = local
         .root
@@ -278,13 +282,6 @@ pub(super) fn apply_concurrent_group_moves(
         }
     }
     debug_assert!(false, "group moves still pending after {max_rounds} rounds");
-}
-
-/// The local group standing for remote's group `id`: the same group,
-/// except that remote's root stands for local's root, whose UUID may
-/// differ.
-fn in_local(id: GroupId, remote_root: GroupId, local_root: GroupId) -> GroupId {
-    if id == remote_root { local_root } else { id }
 }
 
 /// `true` iff `subject` can be moved under `new_parent` in `root`'s tree:

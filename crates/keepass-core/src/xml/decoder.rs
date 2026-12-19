@@ -1553,11 +1553,11 @@ fn capture_unknown_empty(start: BytesStart<'_>) -> Result<UnknownElement, XmlErr
 
 /// `start` with each attribute value passed through [`legal_escaped`].
 ///
-/// Kept untouched when no value holds anything to leave out. Otherwise
-/// the tag is rebuilt, which writes every value between double quotes:
-/// a value the file wrote between single quotes may hold a raw `"`, so
-/// that is written as `&quot;` (and a raw `<`, which no attribute value
-/// may hold, as `&lt;`) or the saved file wouldn't open.
+/// Kept untouched when no value holds anything to leave out or escape.
+/// Otherwise the tag is rebuilt, which writes every value between double
+/// quotes: a value the file wrote between single quotes may hold a raw
+/// `"`, so that is written as `&quot;` (and a raw `<`, which no attribute
+/// value may hold, as `&lt;`) or the saved file wouldn't open.
 ///
 /// Attributes this can't parse are kept as written: an unknown element's
 /// attributes are opaque here, and refusing the file over one would be
@@ -1604,8 +1604,12 @@ fn legal_start(start: BytesStart<'_>) -> BytesStart<'_> {
 ///   followed by a low one, which is written instead as one reference to
 ///   the character they encode).
 ///
-/// Every other reference is kept as written, including an entity name
-/// the decoder doesn't know. Borrowed when nothing was left out.
+/// A reference's name is read less any character XML forbids, so leaving
+/// one out can't turn it into a reference to a forbidden character. Every
+/// other reference is kept as written, less those characters, including
+/// an entity name the decoder doesn't know. A bare `&`, one that starts
+/// no reference, is written as `&amp;`, so nothing after it can make it
+/// one. Borrowed when nothing was left out or escaped.
 fn legal_escaped(escaped: &str) -> Cow<'_, str> {
     if !escaped.contains('&') {
         return without_illegal_chars(escaped);
@@ -1615,20 +1619,22 @@ fn legal_escaped(escaped: &str) -> Cow<'_, str> {
     let mut rest = escaped;
     while let Some(c) = rest.chars().next() {
         let reference = if c == '&' {
-            rest.find(';').map(|end| &rest[..=end])
+            leading_reference(rest)
         } else {
             None
         };
         let Some(reference) = reference else {
             rest = &rest[c.len_utf8()..];
             high_surrogate = None;
-            if is_kdbx_text_char(c) {
+            if c == '&' {
+                out.push_str("&amp;");
+            } else if is_kdbx_text_char(c) {
                 out.push(c);
             }
             continue;
         };
         rest = &rest[reference.len()..];
-        let name = &reference[1..reference.len() - 1];
+        let name = without_illegal_chars(&reference[1..reference.len() - 1]);
         let resolved = super::resolve_general_ref(name.as_bytes());
         if let Ok(super::Reference::Surrogate(unit)) = resolved {
             let joined = high_surrogate
@@ -1648,7 +1654,10 @@ fn legal_escaped(escaped: &str) -> Cow<'_, str> {
             Ok(super::Reference::Char(c)) if !is_kdbx_text_char(c) => {}
             Ok(super::Reference::OutOfRange) => {}
             // Kept as written, less any character XML forbids.
-            _ => out.push_str(&without_illegal_chars(reference)),
+            _ => {
+                // Writing to a String can't fail.
+                let _ = write!(out, "&{name};");
+            }
         }
     }
     if out == escaped {
@@ -1656,6 +1665,21 @@ fn legal_escaped(escaped: &str) -> Cow<'_, str> {
     } else {
         Cow::Owned(out)
     }
+}
+
+/// The reference `rest` starts with, `&` through `;`, if it starts with
+/// one. A name holding ASCII whitespace, another `&`, or a `"` or `<`
+/// (neither can be in an XML name) isn't one: the leading `&` is a bare
+/// ampersand, and a reference after it (as in `R & D&#x1;`) must be read
+/// on its own, not swallowed into one long false name.
+fn leading_reference(rest: &str) -> Option<&str> {
+    let name_and_rest = rest.strip_prefix('&')?;
+    let name_end = name_and_rest
+        .find(|ch: char| matches!(ch, ';' | '&' | '"' | '<') || ch.is_ascii_whitespace())?;
+    let semicolon = '&'.len_utf8() + name_end;
+    name_and_rest[name_end..]
+        .starts_with(';')
+        .then(|| &rest[..=semicolon])
 }
 
 /// `text` without the characters that aren't KDBX text
@@ -3639,6 +3663,39 @@ mod tests {
                 "<Box c=\"p&quot;q\">t</Box>",
             ]
         );
+    }
+
+    /// A bare `&` is not the start of a reference that runs to the next
+    /// `;`: the character reference after it is still read on its own,
+    /// and left out when it names a character XML forbids. Leaving
+    /// something out never assembles a forbidden reference from what is
+    /// left: a bare `&` is written as `&amp;`, and a reference's name is
+    /// resolved less any forbidden character. (A bare `&` in element text
+    /// is refused by the XML reader before capture, so text is checked
+    /// only for a forbidden character inside a reference.)
+    #[test]
+    fn a_bare_ampersand_does_not_shield_a_later_forbidden_reference() {
+        let xml = "<KeePassFile><Meta><Generator>G</Generator>\
+            <Ext a='R & D&#x1;' b='x&\ty&#x2;' c='&#x&#x3;1;' d='&\u{C}#x1;' \
+            e='&b\u{4}ad;' f='&x\"y;'/><In>t&#x\u{5}1;u</In></Meta>\
+            <Root><Group><UUID>AAAAAAAAAAAAAAAAAAAAAA==</UUID><Name>R</Name></Group></Root></KeePassFile>";
+        let once = decode_vault(xml.as_bytes()).expect("the file opens");
+        let raw: Vec<String> = once
+            .meta
+            .unknown_xml
+            .iter()
+            .map(|u| String::from_utf8(u.raw_xml.clone()).expect("utf8"))
+            .collect();
+        assert_eq!(
+            raw,
+            [
+                "<Ext a=\"R &amp; D\" b=\"x&amp;\ty\" c=\"&amp;#x1;\" d=\"&amp;#x1;\" e=\"&bad;\" f=\"&amp;x&quot;y;\"/>",
+                "<In>tu</In>",
+            ]
+        );
+        let bytes = crate::xml::encoder::encode_vault(&once).expect("encode");
+        let twice = decode_vault(&bytes).expect("the saved file opens");
+        assert_eq!(twice.meta.unknown_xml, once.meta.unknown_xml);
     }
 
     #[test]

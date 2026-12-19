@@ -17,6 +17,7 @@ use std::collections::{HashMap, HashSet};
 use keepass_core::model::{Entry, EntryId, GroupId, Vault};
 use uuid::Uuid;
 
+use crate::apply::in_local;
 use crate::conflict::EntryConflict;
 use crate::entry_merge::{Side, local_edited_after, merge_entry};
 use crate::{MergeError, MergeOutcome};
@@ -81,8 +82,14 @@ pub fn merge(local: &Vault, remote: &Vault) -> Result<MergeOutcome, MergeError> 
 
     let local_entries: HashMap<EntryId, &Entry> =
         local.root.iter_entries().map(|e| (e.id, e)).collect();
-    let remote_entries: HashMap<EntryId, &Entry> =
-        remote.root.iter_entries().map(|e| (e.id, e)).collect();
+    // Each remote entry with its parent, in local's terms (remote's root
+    // stands for local's root), so the symmetric edit-vs-delete restore
+    // can target the right group on apply.
+    let remote_entries: HashMap<EntryId, (&Entry, GroupId)> = remote
+        .root
+        .iter_entries_with_parent()
+        .map(|(e, p)| (e.id, (e, in_local(p, remote.root.id, local.root.id))))
+        .collect();
 
     let local_tombstones: HashMap<Uuid, Option<chrono::DateTime<chrono::Utc>>> = local
         .deleted_objects
@@ -103,24 +110,16 @@ pub fn merge(local: &Vault, remote: &Vault) -> Result<MergeOutcome, MergeError> 
         .copied()
         .collect();
 
-    // Parent-map for remote-only entries so the symmetric edit-vs-
-    // delete restore can target the right group on apply.
-    let remote_parents: HashMap<EntryId, GroupId> = remote
-        .root
-        .iter_entries_with_parent()
-        .map(|(e, p)| (e.id, p))
-        .collect();
-
     for id in all_ids {
         match (local_entries.get(&id), remote_entries.get(&id)) {
-            (Some(l), Some(r)) => {
+            (Some(l), Some((r, _))) => {
                 route_both_present(id, l, r, &local.binaries, &remote.binaries, &mut outcome);
             }
             (Some(l), None) => route_local_only(id, l, &remote_tombstones, &mut outcome),
-            (None, Some(r)) => route_remote_only(
+            (None, Some((r, remote_parent))) => route_remote_only(
                 id,
                 r,
-                remote_parents.get(&id).copied().unwrap_or(remote.root.id),
+                *remote_parent,
                 &local_tombstones,
                 &remote_tombstones,
                 &mut outcome,
@@ -282,11 +281,11 @@ fn route_local_only(
 /// (remote edited after local deleted). The entry id lands in
 /// `delete_edit_conflicts`; the apply step uses the
 /// `delete_edit_restore_from_remote` sidecar to restore the entry
-/// under `remote_parent` per spec §4 "edit wins". Without that
-/// symmetric check, the remote edit would silently fall into
-/// `local_deletions_pending_sync` (a no-op bucket on apply) and the
-/// two peers would diverge — a real bug the Tier 2 chaos runner
-/// surfaced.
+/// under `remote_parent` (remote's parent, in local's terms) per spec
+/// §4 "edit wins". Without that symmetric check, the remote edit would
+/// silently fall into `local_deletions_pending_sync` (a no-op bucket on
+/// apply) and the two peers would diverge — a real bug the Tier 2 chaos
+/// runner surfaced.
 fn route_remote_only(
     id: EntryId,
     remote: &Entry,
