@@ -448,3 +448,131 @@ fn a_group_move_that_would_nest_groups_too_deep_is_skipped() {
         );
     }
 }
+
+#[test]
+fn a_remote_only_group_that_would_nest_groups_too_deep_goes_to_the_top_level() {
+    // Both sides nest a chain under the root as deep as a vault may go.
+    // Remote alone holds `New`, under a group of the chain: added there
+    // while the tree stays within the limit, at local's top level past it.
+    let max = u128::from(keepass_core::xml::MAX_GROUP_DEPTH);
+    let new = GroupId(Uuid::from_u128(0x1_0000));
+    let t1 = ts(2026, 1, 1, 0, 1, 0);
+    // The chain's groups are 1..max, group n at level n + 1.
+    let chain = || {
+        let mut v = Vault::empty(GroupId(Uuid::nil()));
+        let mut parent = &mut v.root;
+        for n in 1..max {
+            parent = group_in(parent, n, &format!("G{n}"));
+            group_times(parent, t1);
+        }
+        v
+    };
+    // Under the group at level max - 1, `New` sits at exactly max levels.
+    for (under, allowed) in [(max - 2, true), (max - 1, false)] {
+        let mut local = chain();
+        let mut remote = chain();
+        let parent = remote
+            .root
+            .group_mut(GroupId(Uuid::from_u128(under)))
+            .unwrap();
+        group_times(group_in(parent, 0x1_0000, "New"), t1);
+        merge_into(&mut local, &remote);
+        let expected = if allowed {
+            GroupId(Uuid::from_u128(under))
+        } else {
+            local.root.id
+        };
+        assert_eq!(
+            local.root.group_parent(new),
+            Some(expected),
+            "under G{under}"
+        );
+        assert!(
+            levels(&local.root) <= keepass_core::xml::MAX_GROUP_DEPTH,
+            "under G{under}"
+        );
+    }
+}
+
+/// How many levels `group`'s subtree spans, `group` itself being one.
+fn levels(group: &Group) -> u32 {
+    1 + group.groups.iter().map(levels).max().unwrap_or(0)
+}
+
+#[test]
+fn a_remote_only_group_too_deep_for_now_follows_its_parent_once_a_move_makes_room() {
+    // Both sides nest a chain under the root, and hold `P`: local at the
+    // deepest level a vault may go, under the chain; remote at its top
+    // level, with `New` and its child `Child` (groups only remote has)
+    // under `P`. `New` doesn't fit under local's `P`, so it starts at
+    // local's top level. Where remote moved `P` later, `P` moves to the
+    // top level and `New` follows it there; where local moved it later,
+    // `P` stays and `New` stays at the top level.
+    let max = u128::from(keepass_core::xml::MAX_GROUP_DEPTH);
+    // `New` sorts before `P`, so its move is first tried while it doesn't
+    // fit yet, and made in the round after `P` moves.
+    let new = GroupId(Uuid::from_u128(0x1_0000));
+    let p = GroupId(Uuid::from_u128(0x1_0001));
+    let child = GroupId(Uuid::from_u128(0x1_0002));
+    let t1 = ts(2026, 1, 1, 0, 1, 0);
+    let t2 = ts(2026, 1, 1, 0, 2, 0);
+    // The chain's groups are 1..max - 1, group n at level n + 1, so `P`
+    // under the last of them is at level max.
+    let vault = |p_deep: bool, p_at| {
+        let mut v = Vault::empty(GroupId(Uuid::nil()));
+        let mut parent = &mut v.root;
+        for n in 1..max - 1 {
+            parent = group_in(parent, n, &format!("G{n}"));
+            group_times(parent, t1);
+        }
+        let parent = if p_deep {
+            v.root.group_mut(GroupId(Uuid::from_u128(max - 2))).unwrap()
+        } else {
+            &mut v.root
+        };
+        group_times(group_in(parent, 0x1_0001, "P"), p_at);
+        v
+    };
+    for remote_moved_later in [true, false] {
+        let (local_at, remote_at) = if remote_moved_later {
+            (t1, t2)
+        } else {
+            (t2, t1)
+        };
+        let mut local = vault(true, local_at);
+        let mut remote = vault(false, remote_at);
+        let new_group = group_in(remote.root.group_mut(p).unwrap(), 0x1_0000, "New");
+        group_times(new_group, t1);
+        group_times(group_in(new_group, 0x1_0002, "Child"), t1);
+        merge_into(&mut local, &remote);
+        let case = format!("remote moved later: {remote_moved_later}");
+        let (p_parent, new_parent) = if remote_moved_later {
+            (local.root.id, p)
+        } else {
+            (GroupId(Uuid::from_u128(max - 2)), local.root.id)
+        };
+        assert_eq!(local.root.group_parent(p), Some(p_parent), "{case}");
+        assert_eq!(local.root.group_parent(new), Some(new_parent), "{case}");
+        assert_eq!(local.root.group_parent(child), Some(new), "{case}");
+        assert!(
+            levels(&local.root) <= keepass_core::xml::MAX_GROUP_DEPTH,
+            "{case}"
+        );
+    }
+}
+
+#[test]
+fn a_remote_only_top_level_group_goes_to_local_top_level_when_remote_root_reuses_a_local_uuid() {
+    // Remote's root carries the UUID of a group local holds beneath its
+    // own root. A group only remote has, at remote's top level, goes to
+    // local's top level, not under that local group.
+    let other = GroupId(Uuid::from_u128(0x20));
+    let new = GroupId(Uuid::from_u128(0x30));
+    let t1 = ts(2026, 1, 1, 0, 1, 0);
+    let mut local = Vault::empty(GroupId(Uuid::from_u128(0xA)));
+    group_times(group_in(&mut local.root, 0x20, "Other"), t1);
+    let mut remote = Vault::empty(other);
+    group_times(group_in(&mut remote.root, 0x30, "New"), t1);
+    merge_into(&mut local, &remote);
+    assert_eq!(local.root.group_parent(new), Some(local.root.id));
+}

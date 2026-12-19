@@ -41,8 +41,9 @@ pub(super) fn apply_group_tree(local: &mut Vault, remote: &Vault) {
     // Pass 3: add any remote group not present locally, even one local
     // tombstoned: [`materialize_group_tombstones`] drops it again unless
     // content survives under it. Insert under the resolved parent
-    // (matches remote's path) or under local's root as fallback.
-    add_remote_only_groups(local, remote);
+    // (matches remote's path), or under local's root where that parent
+    // is missing or the group would nest too deep under it.
+    let displaced = add_remote_only_groups(local, remote);
 
     // Pass 4: reparent groups whose parent differs between sides and
     // whose remote `location_changed` is strictly newer. A group moved
@@ -55,7 +56,9 @@ pub(super) fn apply_group_tree(local: &mut Vault, remote: &Vault) {
     // in it. Run first, the move found no target, left the group at the
     // root, and the timestamp reconcile then stopped a later merge from
     // retrying it, so the two replicas never agreed.
-    apply_concurrent_group_moves(local, remote);
+    // It also moves a group pass 3 put at the root for want of room to
+    // its remote parent, once moves have made room there.
+    apply_concurrent_group_moves(local, remote, &displaced);
 
     // Pass 5: reparent entries whose owning group differs between
     // sides. Spec §2.3 arbitrates concurrent entry moves by LWW; we
@@ -170,9 +173,17 @@ pub(super) fn apply_concurrent_entry_moves(local: &mut Vault, remote: &Vault) {
 /// moves across the two sides, such as two groups each moved under the
 /// other on different sides.
 ///
+/// A group in `displaced`, which [`add_remote_only_groups`] put at the
+/// root because it would have nested too deep under its remote parent,
+/// moves there whatever the location-change times, as soon as it fits.
+///
 /// Spec §6 prose templates the activity-log entry; emission is audit
 /// item 10 / future slice.
-pub(super) fn apply_concurrent_group_moves(local: &mut Vault, remote: &Vault) {
+pub(super) fn apply_concurrent_group_moves(
+    local: &mut Vault,
+    remote: &Vault,
+    displaced: &HashSet<GroupId>,
+) {
     // `iter_groups_with_parent` yields `(group, Option<parent>)` self-
     // first; the root's `None` parent is filtered out so the map holds
     // only child→parent edges (root has no parent), matching the old
@@ -181,7 +192,7 @@ pub(super) fn apply_concurrent_group_moves(local: &mut Vault, remote: &Vault) {
     let remote_parents: HashMap<GroupId, GroupId> = remote
         .root
         .iter_groups_with_parent()
-        .filter_map(|(g, p)| p.map(|pid| (g.id, if pid == remote_root { local_root } else { pid })))
+        .filter_map(|(g, p)| p.map(|pid| (g.id, in_local(pid, remote_root, local_root))))
         .collect();
     let remote_loc: HashMap<GroupId, Option<chrono::DateTime<chrono::Utc>>> = remote
         .root
@@ -216,7 +227,7 @@ pub(super) fn apply_concurrent_group_moves(local: &mut Vault, remote: &Vault) {
             }
             let r_loc = remote_loc.get(id).copied().flatten();
             let l_loc = local_loc.get(id).copied().flatten();
-            if later_wins(l_loc, r_loc) {
+            if later_wins(l_loc, r_loc) || displaced.contains(id) {
                 moves.push((*id, *remote_parent));
             }
         }
@@ -252,7 +263,8 @@ pub(super) fn apply_concurrent_group_moves(local: &mut Vault, remote: &Vault) {
                 continue;
             }
             any_moved = true;
-            if let Some(local_parent) = local_parent {
+            // A displaced group never had a local position to move from.
+            if let Some(local_parent) = local_parent.filter(|_| !displaced.contains(&id)) {
                 crate::events::emit(&crate::MergeEvent::GroupConcurrentMove {
                     group: id,
                     name,
@@ -266,6 +278,13 @@ pub(super) fn apply_concurrent_group_moves(local: &mut Vault, remote: &Vault) {
         }
     }
     debug_assert!(false, "group moves still pending after {max_rounds} rounds");
+}
+
+/// The local group standing for remote's group `id`: the same group,
+/// except that remote's root stands for local's root, whose UUID may
+/// differ.
+fn in_local(id: GroupId, remote_root: GroupId, local_root: GroupId) -> GroupId {
+    if id == remote_root { local_root } else { id }
 }
 
 /// `true` iff `subject` can be moved under `new_parent` in `root`'s tree:
@@ -352,12 +371,14 @@ pub(super) fn take_later_group_metadata(local: &mut Group, remote: &Group) {
 /// it: a cycle of moves across the two sides (two or more groups each
 /// moved under the next), a group under different parents with equal or
 /// missing location-change times on both sides, or a move that would
-/// nest groups too deep. A group one side deleted that the other
-/// moved a live group under comes back to hold it: the moved group is
-/// content under it, and a tombstoned group with surviving content
-/// stays. The group's edit time
-/// is the later of the two sides' (`remote_root` supplies remote's), since
-/// group times are only reconciled after `apply_merge` returns.
+/// nest groups too deep. They also differ where
+/// [`add_remote_only_groups`] put a group at the root for want of room
+/// under its remote parent and no move made room. A group one side
+/// deleted that the other moved a live group under comes back to hold
+/// it: the moved group is content under it, and a tombstoned group with
+/// surviving content stays. The group's edit time is the later of the
+/// two sides' (`remote_root` supplies remote's), since group times are
+/// only reconciled after `apply_merge` returns.
 pub(super) fn materialize_group_tombstones(
     root: &mut Group,
     tombstones: &mut Vec<DeletedObject>,
@@ -405,8 +426,20 @@ fn settle_tombstoned_group(
     alive
 }
 
-pub(super) fn add_remote_only_groups(local: &mut Vault, remote: &Vault) {
+/// Add every group remote has and local doesn't, under its remote-side
+/// parent. Remote's root stands for local's root, so when the two
+/// vaults' roots differ a group at remote's top level goes to local's.
+/// A group that would nest deeper than
+/// [`keepass_core::xml::MAX_GROUP_DEPTH`] there (a tree no KDBX file can
+/// be saved with) goes to local's top level instead, as does one whose
+/// parent local lacks. Returns the groups put at the top level for being
+/// too deep: [`apply_concurrent_group_moves`] moves each to its remote
+/// parent once the moves leave room there. One still too deep then sits
+/// in a different place on each side, as does a move that pass skips as
+/// too deep.
+pub(super) fn add_remote_only_groups(local: &mut Vault, remote: &Vault) -> HashSet<GroupId> {
     let local_ids: HashSet<GroupId> = local.root.iter_groups().map(|g| g.id).collect();
+    let (local_root, remote_root) = (local.root.id, remote.root.id);
     // (id, parent_id, cloned group) for every non-root remote group;
     // each group's children are covered by their own iteration, so the
     // clone's `groups`/`entries` are cleared before insertion below.
@@ -415,8 +448,9 @@ pub(super) fn add_remote_only_groups(local: &mut Vault, remote: &Vault) {
     let remote_groups: Vec<(GroupId, GroupId, Group)> = remote
         .root
         .iter_groups_with_parent()
-        .filter_map(|(g, p)| p.map(|pid| (g.id, pid, g.clone())))
+        .filter_map(|(g, p)| p.map(|pid| (g.id, in_local(pid, remote_root, local_root), g.clone())))
         .collect();
+    let mut displaced = HashSet::new();
     for (id, parent_id, group_meta) in remote_groups {
         if local_ids.contains(&id) {
             continue;
@@ -427,11 +461,17 @@ pub(super) fn add_remote_only_groups(local: &mut Vault, remote: &Vault) {
         let mut child = group_meta;
         child.groups.clear();
         child.entries.clear();
+        let too_deep = depth_of(&local.root, parent_id, 1)
+            .is_some_and(|parent_depth| parent_depth >= keepass_core::xml::MAX_GROUP_DEPTH);
+        if too_deep {
+            displaced.insert(id);
+        }
         match local.root.group_mut(parent_id) {
-            Some(parent) => parent.groups.push(child),
-            None => local.root.groups.push(child),
+            Some(parent) if !too_deep => parent.groups.push(child),
+            _ => local.root.groups.push(child),
         }
     }
+    displaced
 }
 
 // ---------------------------------------------------------------------------
