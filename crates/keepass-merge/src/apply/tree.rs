@@ -12,13 +12,17 @@ use crate::binary_pool::BinaryPoolRemap;
 use crate::entry_merge::{AttachmentAutoResolution, Side};
 use crate::hash::{entry_content_hash, sha256};
 use crate::history_merge::{Lineage, merge_histories};
+use crate::or_set::{BothSlots, read_both_slots, settle_slot};
 use crate::time::{
     advance_only_max, conservative_edit_wins, later_wins, second_resolution, strictly_after,
 };
 use crate::tombstone::{
-    parse_tombstones, tombstone_set, union_history_tombstones, write_tombstones_to_custom_data,
+    ATTACHMENT_TOMBSTONE_CUSTOM_DATA_KEY, AttachmentTombstone, HistoryTombstone,
+    TAG_STATE_CUSTOM_DATA_KEY, TOMBSTONE_CUSTOM_DATA_KEY, TagState, tombstone_set,
+    union_history_tombstones,
 };
 
+use super::in_local;
 use super::resolution::apply_attachment_resolutions;
 use crate::field_access::copy_field;
 
@@ -35,20 +39,27 @@ pub(super) fn apply_group_tree(local: &mut Vault, remote: &Vault) {
     // from the merged tree once the entry passes have run, by
     // [`materialize_group_tombstones`].
 
-    // Pass 3: reparent groups whose parent differs between sides and
-    // whose remote `location_changed` is strictly newer. Spec §2.2
-    // arbitrates concurrent group-moves via LWW on `location_changed`
-    // — the kdbx-native "when was this last reparented" signal.
-    // Must run BEFORE `add_remote_only_groups` so the move target
-    // exists locally (or fails the safety check) before any new
-    // remote-side group is inserted.
-    apply_concurrent_group_moves(local, remote);
-
-    // Pass 4: add any remote group not present locally, even one local
+    // Pass 3: add any remote group not present locally, even one local
     // tombstoned: [`materialize_group_tombstones`] drops it again unless
     // content survives under it. Insert under the resolved parent
-    // (matches remote's path) or under local's root as fallback.
-    add_remote_only_groups(local, remote);
+    // (matches remote's path), or under local's root where that parent
+    // is missing or the group would nest too deep under it.
+    let displaced = add_remote_only_groups(local, remote);
+
+    // Pass 4: reparent groups whose parent differs between sides and
+    // whose remote `location_changed` is strictly newer. A group moved
+    // under one local deleted brings it back (see
+    // `materialize_group_tombstones`). Spec §2.2
+    // arbitrates concurrent group-moves via LWW on `location_changed`
+    // — the kdbx-native "when was this last reparented" signal.
+    // Must run AFTER `add_remote_only_groups`: a group moved into a
+    // group only remote has needs that group present locally to land
+    // in it. Run first, the move found no target, left the group at the
+    // root, and the timestamp reconcile then stopped a later merge from
+    // retrying it, so the two replicas never agreed.
+    // It also moves a group pass 3 put at the root for want of room to
+    // its remote parent, once moves have made room there.
+    apply_concurrent_group_moves(local, remote, &displaced);
 
     // Pass 5: reparent entries whose owning group differs between
     // sides. Spec §2.3 arbitrates concurrent entry moves by LWW; we
@@ -64,7 +75,9 @@ pub(super) fn apply_group_tree(local: &mut Vault, remote: &Vault) {
 
 /// Reparent locally-existing entries whose remote-side owning group
 /// differs from local's and whose `location_changed` advanced on
-/// remote.
+/// remote. Remote's root stands for local's root, so when the two
+/// vaults' roots differ an entry at remote's top level belongs at
+/// local's.
 ///
 /// Same shape as `apply_concurrent_group_moves`: snapshot parents +
 /// `location_changed` before mutating, then for each entry on both
@@ -77,10 +90,11 @@ pub(super) fn apply_group_tree(local: &mut Vault, remote: &Vault) {
 /// No cycle check is needed for entries: entries can't contain other
 /// entries, so a move can't induce a tree-shape cycle.
 pub(super) fn apply_concurrent_entry_moves(local: &mut Vault, remote: &Vault) {
+    let (local_root, remote_root) = (local.root.id, remote.root.id);
     let remote_parents: HashMap<EntryId, GroupId> = remote
         .root
         .iter_entries_with_parent()
-        .map(|(e, p)| (e.id, p))
+        .map(|(e, p)| (e.id, in_local(p, remote_root, local_root)))
         .collect();
     let local_parents: HashMap<EntryId, GroupId> = local
         .root
@@ -140,27 +154,49 @@ pub(super) fn apply_concurrent_entry_moves(local: &mut Vault, remote: &Vault) {
 /// For each group present on both sides with `remote_parent !=
 /// local_parent` and `remote.location_changed > local.location_changed`,
 /// detach the group from its local parent and re-attach it under the
-/// remote-side parent — provided the move is structurally safe (the
-/// new parent isn't the group itself or a descendant of it; otherwise
-/// the relocation would create a cycle and the move is skipped, with
-/// the locally-recorded position retained).
+/// remote-side parent — provided the move is structurally safe: the new
+/// parent is in local, isn't the group itself or a descendant of it
+/// (that relocation would create a cycle), and wouldn't nest groups
+/// deeper than [`keepass_core::xml::MAX_GROUP_DEPTH`] (a tree no KDBX
+/// file can be saved with). An unsafe move is skipped, with the
+/// locally-recorded position retained. Remote's root stands for local's
+/// root, so when the two vaults' roots differ a group remote moved to
+/// its top level moves to local's.
+///
+/// Whether a move is safe can depend on another move: a group moved
+/// under a group that is, until its own move, still beneath it. So the
+/// pass repeats until a round makes no move, taking the moves in UUID
+/// order each round so every replica applies them in the same order.
+/// It ends: a move puts a group under its remote parent and nothing
+/// moves it away again, so each round but the last settles one more
+/// group, and there are at most as many rounds as groups plus one. As a
+/// backstop against a future change breaking that, the pass stops after
+/// that many rounds (asserting in debug builds), leaving any move not
+/// yet made at its local position, as for an unsafe move. A move that
+/// stays unsafe once every other has been made is skipped: a cycle of
+/// moves across the two sides, such as two groups each moved under the
+/// other on different sides.
+///
+/// A group in `displaced`, which [`add_remote_only_groups`] put at the
+/// root because it would have nested too deep under its remote parent,
+/// moves there whatever the location-change times, as soon as it fits.
 ///
 /// Spec §6 prose templates the activity-log entry; emission is audit
 /// item 10 / future slice.
-pub(super) fn apply_concurrent_group_moves(local: &mut Vault, remote: &Vault) {
+pub(super) fn apply_concurrent_group_moves(
+    local: &mut Vault,
+    remote: &Vault,
+    displaced: &HashSet<GroupId>,
+) {
     // `iter_groups_with_parent` yields `(group, Option<parent>)` self-
     // first; the root's `None` parent is filtered out so the map holds
     // only child→parent edges (root has no parent), matching the old
     // `collect_parents`.
+    let (local_root, remote_root) = (local.root.id, remote.root.id);
     let remote_parents: HashMap<GroupId, GroupId> = remote
         .root
         .iter_groups_with_parent()
-        .filter_map(|(g, p)| p.map(|pid| (g.id, pid)))
-        .collect();
-    let local_parents: HashMap<GroupId, GroupId> = local
-        .root
-        .iter_groups_with_parent()
-        .filter_map(|(g, p)| p.map(|pid| (g.id, pid)))
+        .filter_map(|(g, p)| p.map(|pid| (g.id, in_local(pid, remote_root, local_root))))
         .collect();
     let remote_loc: HashMap<GroupId, Option<chrono::DateTime<chrono::Utc>>> = remote
         .root
@@ -173,57 +209,87 @@ pub(super) fn apply_concurrent_group_moves(local: &mut Vault, remote: &Vault) {
         .map(|g| (g.id, g.times.location_changed))
         .collect();
 
-    // Build the move list before mutating; mutating local mid-iteration
-    // would invalidate the parent map.
-    let mut moves: Vec<(GroupId, GroupId)> = Vec::new();
-    for (id, remote_parent) in &remote_parents {
-        let Some(local_parent) = local_parents.get(id) else {
-            // Group not on local at all — handled by
-            // `add_remote_only_groups` in the next pass.
-            continue;
-        };
-        if remote_parent == local_parent {
-            continue;
+    // Each round but the last settles at least one group (see above).
+    let max_rounds = local_loc.len() + 1;
+    for _ in 0..max_rounds {
+        let local_parents: HashMap<GroupId, GroupId> = local
+            .root
+            .iter_groups_with_parent()
+            .filter_map(|(g, p)| p.map(|pid| (g.id, pid)))
+            .collect();
+        // Build the move list before mutating; mutating local
+        // mid-iteration would invalidate the parent map.
+        let mut moves: Vec<(GroupId, GroupId)> = Vec::new();
+        for (id, remote_parent) in &remote_parents {
+            let Some(local_parent) = local_parents.get(id) else {
+                // Defensive: `add_remote_only_groups` has added every
+                // remote group.
+                continue;
+            };
+            if remote_parent == local_parent {
+                continue;
+            }
+            let r_loc = remote_loc.get(id).copied().flatten();
+            let l_loc = local_loc.get(id).copied().flatten();
+            if later_wins(l_loc, r_loc) || displaced.contains(id) {
+                moves.push((*id, *remote_parent));
+            }
         }
-        let r_loc = remote_loc.get(id).copied().flatten();
-        let l_loc = local_loc.get(id).copied().flatten();
-        if later_wins(l_loc, r_loc) {
-            moves.push((*id, *remote_parent));
-        }
-    }
+        moves.sort_unstable_by_key(|(id, _)| id.0);
 
-    for (id, new_parent_id) in moves {
-        if !is_safe_reparent(&local.root, id, new_parent_id) {
-            continue;
+        let mut any_moved = false;
+        for (id, new_parent_id) in moves {
+            if !is_safe_reparent(&local.root, id, new_parent_id) {
+                continue;
+            }
+            let local_parent = local_parents.get(&id).copied();
+            let Some((detached, old_parent_id)) = local.root.detach_group(id) else {
+                continue;
+            };
+            let name = detached.name.clone();
+            // `is_safe_reparent` found the new parent outside the group, so
+            // it is still there; but a tree holding two groups with one UUID
+            // can detach a different one than it checked. Then the group
+            // goes back under the parent it came from, which stays in the
+            // tree, and no move is counted.
+            let moves_there = local.root.group(new_parent_id).is_some();
+            let target = if moves_there {
+                new_parent_id
+            } else {
+                old_parent_id
+            };
+            match local.root.group_mut(target) {
+                Some(parent) => parent.groups.push(detached),
+                // Can't happen (see above); keep the group rather than lose it.
+                None => local.root.groups.push(detached),
+            }
+            if !moves_there {
+                continue;
+            }
+            any_moved = true;
+            // A displaced group never had a local position to move from.
+            if let Some(local_parent) = local_parent.filter(|_| !displaced.contains(&id)) {
+                crate::events::emit(&crate::MergeEvent::GroupConcurrentMove {
+                    group: id,
+                    name,
+                    local_parent,
+                    remote_parent: new_parent_id,
+                });
+            }
         }
-        let local_parent = local_parents.get(&id).copied();
-        let Some((detached, _)) = local.root.detach_group(id) else {
-            continue;
-        };
-        let name = detached.name.clone();
-        // Find new parent and insert. If the new parent isn't present
-        // locally either (e.g. concurrent restructure on both sides),
-        // restore at the root so the group isn't lost.
-        match local.root.group_mut(new_parent_id) {
-            Some(parent) => parent.groups.push(detached),
-            None => local.root.groups.push(detached),
-        }
-        if let Some(local_parent) = local_parent {
-            crate::events::emit(&crate::MergeEvent::GroupConcurrentMove {
-                group: id,
-                name,
-                local_parent,
-                remote_parent: new_parent_id,
-            });
+        if !any_moved {
+            return;
         }
     }
+    debug_assert!(false, "group moves still pending after {max_rounds} rounds");
 }
 
-/// `true` iff moving `subject` under `new_parent` preserves a tree
-/// (no cycle): the new parent is neither the subject itself nor any
-/// descendant of it.
+/// `true` iff `subject` can be moved under `new_parent` in `root`'s tree:
+/// both are in it, the move preserves a tree (no cycle): the new parent
+/// is neither the subject itself nor any descendant of it, and the tree
+/// stays within [`keepass_core::xml::MAX_GROUP_DEPTH`] levels.
 fn is_safe_reparent(root: &Group, subject: GroupId, new_parent: GroupId) -> bool {
-    if subject == new_parent {
+    if subject == new_parent || root.group(new_parent).is_none() {
         return false;
     }
     let Some(subject_group) = root.group(subject) else {
@@ -234,7 +300,29 @@ fn is_safe_reparent(root: &Group, subject: GroupId, new_parent: GroupId) -> bool
     // `Group::group` is self-inclusive, but `subject == new_parent` is
     // already rejected above, so a hit here can only be a *proper*
     // descendant of `subject` — exactly the cycle-inducing case.
-    subject_group.group(new_parent).is_none()
+    if subject_group.group(new_parent).is_some() {
+        return false;
+    }
+    depth_of(root, new_parent, 1).is_some_and(|parent_depth| {
+        parent_depth + height(subject_group) <= keepass_core::xml::MAX_GROUP_DEPTH
+    })
+}
+
+/// The level of the group `id` in `group`'s subtree, `group` being at
+/// `depth`.
+fn depth_of(group: &Group, id: GroupId, depth: u32) -> Option<u32> {
+    if group.id == id {
+        return Some(depth);
+    }
+    group
+        .groups
+        .iter()
+        .find_map(|child| depth_of(child, id, depth + 1))
+}
+
+/// How many levels `group`'s subtree spans, `group` itself being one.
+fn height(group: &Group) -> u32 {
+    1 + group.groups.iter().map(height).max().unwrap_or(0)
 }
 
 pub(super) fn take_later_group_metadata(local: &mut Group, remote: &Group) {
@@ -273,10 +361,21 @@ pub(super) fn take_later_group_metadata(local: &mut Group, remote: &Group) {
 /// Judging the group by its own modification time alone, before the
 /// entries were placed, dropped entries created or edited under it after
 /// the delete together with the group, with no tombstone for them.
-/// Deciding from the merged tree is a pure function of the converged
-/// state, so both replicas reach the same verdict. The group's edit time
-/// is the later of the two sides' (`remote_root` supplies remote's), since
-/// group times are only reconciled after `apply_merge` returns.
+/// Deciding from the merged tree makes the verdict a pure function of
+/// that tree, so replicas holding the same merged tree reach the same
+/// verdict. Replicas can still hold different trees where
+/// [`apply_concurrent_group_moves`] leaves a group where each side has
+/// it: a cycle of moves across the two sides (two or more groups each
+/// moved under the next), a group under different parents with equal or
+/// missing location-change times on both sides, or a move that would
+/// nest groups too deep. They also differ where
+/// [`add_remote_only_groups`] put a group at the root for want of room
+/// under its remote parent and no move made room. A group one side
+/// deleted that the other moved a live group under comes back to hold
+/// it: the moved group is content under it, and a tombstoned group with
+/// surviving content stays. The group's edit time is the later of the
+/// two sides' (`remote_root` supplies remote's), since group times are
+/// only reconciled after `apply_merge` returns.
 pub(super) fn materialize_group_tombstones(
     root: &mut Group,
     tombstones: &mut Vec<DeletedObject>,
@@ -324,8 +423,20 @@ fn settle_tombstoned_group(
     alive
 }
 
-pub(super) fn add_remote_only_groups(local: &mut Vault, remote: &Vault) {
+/// Add every group remote has and local doesn't, under its remote-side
+/// parent. Remote's root stands for local's root, so when the two
+/// vaults' roots differ a group at remote's top level goes to local's.
+/// A group that would nest deeper than
+/// [`keepass_core::xml::MAX_GROUP_DEPTH`] there (a tree no KDBX file can
+/// be saved with) goes to local's top level instead, as does one whose
+/// parent local lacks. Returns the groups put at the top level for being
+/// too deep: [`apply_concurrent_group_moves`] moves each to its remote
+/// parent once the moves leave room there. One still too deep then sits
+/// in a different place on each side, as does a move that pass skips as
+/// too deep.
+pub(super) fn add_remote_only_groups(local: &mut Vault, remote: &Vault) -> HashSet<GroupId> {
     let local_ids: HashSet<GroupId> = local.root.iter_groups().map(|g| g.id).collect();
+    let (local_root, remote_root) = (local.root.id, remote.root.id);
     // (id, parent_id, cloned group) for every non-root remote group;
     // each group's children are covered by their own iteration, so the
     // clone's `groups`/`entries` are cleared before insertion below.
@@ -334,8 +445,9 @@ pub(super) fn add_remote_only_groups(local: &mut Vault, remote: &Vault) {
     let remote_groups: Vec<(GroupId, GroupId, Group)> = remote
         .root
         .iter_groups_with_parent()
-        .filter_map(|(g, p)| p.map(|pid| (g.id, pid, g.clone())))
+        .filter_map(|(g, p)| p.map(|pid| (g.id, in_local(pid, remote_root, local_root), g.clone())))
         .collect();
+    let mut displaced = HashSet::new();
     for (id, parent_id, group_meta) in remote_groups {
         if local_ids.contains(&id) {
             continue;
@@ -346,11 +458,17 @@ pub(super) fn add_remote_only_groups(local: &mut Vault, remote: &Vault) {
         let mut child = group_meta;
         child.groups.clear();
         child.entries.clear();
+        let too_deep = depth_of(&local.root, parent_id, 1)
+            .is_some_and(|parent_depth| parent_depth >= keepass_core::xml::MAX_GROUP_DEPTH);
+        if too_deep {
+            displaced.insert(id);
+        }
         match local.root.group_mut(parent_id) {
-            Some(parent) => parent.groups.push(child),
-            None => local.root.groups.push(child),
+            Some(parent) if !too_deep => parent.groups.push(child),
+            _ => local.root.groups.push(child),
         }
     }
+    displaced
 }
 
 // ---------------------------------------------------------------------------
@@ -411,12 +529,15 @@ pub(super) fn build_merged_entry(
     // Union the two sides' history tombstones before merging. Both
     // sides' lists must contribute so a deletion issued on either
     // peer survives this merge — see history-tombstones design doc.
-    // Parse failures degrade silently to empty (a corrupt custom_data
-    // value shouldn't crash a merge; the value will be overwritten
-    // by the unioned-and-reserialised list below regardless).
-    let local_ts = parse_tombstones(&local.custom_data).unwrap_or_default();
-    let remote_ts = parse_tombstones(&remote.custom_data).unwrap_or_default();
-    let unioned_ts = union_history_tombstones(&local_ts, &remote_ts);
+    // A list that doesn't parse reads as empty here and doesn't fail
+    // the merge; the merged entry then keeps local's list as it was
+    // (see `BothSlots::parsed`).
+    let tombstones: BothSlots<Vec<HistoryTombstone>> = read_both_slots(
+        &local.custom_data,
+        &remote.custom_data,
+        TOMBSTONE_CUSTOM_DATA_KEY,
+    );
+    let unioned_ts = union_history_tombstones(&tombstones.local, &tombstones.remote);
     let ts_set = tombstone_set(&unioned_ts);
     let mut combined = merge_histories(
         Lineage {
@@ -513,8 +634,14 @@ pub(super) fn build_merged_entry(
     // next sync. Without this, the merged side would carry only its
     // own pre-merge tombstones and the other side's would have to
     // arrive (and need re-merging) on every subsequent sync round.
-    // Apply path is pure → no wall-clock stamp.
-    write_tombstones_to_custom_data(&mut merged.custom_data, &unioned_ts, None);
+    settle_slot(
+        &mut merged.custom_data,
+        &local.custom_data,
+        TOMBSTONE_CUSTOM_DATA_KEY,
+        tombstones.parsed,
+        &unioned_ts,
+        unioned_ts.is_empty(),
+    );
     merged
 }
 
@@ -556,16 +683,19 @@ pub(super) fn union_history_tombstones_across_entries(
         let Some(&remote_entry) = remote_entries.get(&entry.id) else {
             continue;
         };
-        let local_ts = crate::tombstone::parse_tombstones(&entry.custom_data).unwrap_or_default();
-        let remote_ts =
-            crate::tombstone::parse_tombstones(&remote_entry.custom_data).unwrap_or_default();
+        let tombstones: BothSlots<Vec<HistoryTombstone>> = read_both_slots(
+            &entry.custom_data,
+            &remote_entry.custom_data,
+            TOMBSTONE_CUSTOM_DATA_KEY,
+        );
         // Skip the rewrite work entirely when neither side has any
         // tombstones — the overwhelmingly common case. Bare scan
         // cost only.
-        if local_ts.is_empty() && remote_ts.is_empty() {
+        if tombstones.local.is_empty() && tombstones.remote.is_empty() {
             continue;
         }
-        let unioned = crate::tombstone::union_history_tombstones(&local_ts, &remote_ts);
+        let unioned =
+            crate::tombstone::union_history_tombstones(&tombstones.local, &tombstones.remote);
         let ts_set = crate::tombstone::tombstone_set(&unioned);
         // Filter local's history against the unioned set. Records
         // tombstoned on either side drop here. A content-hash mismatch
@@ -578,9 +708,17 @@ pub(super) fn union_history_tombstones_across_entries(
             !ts_set.contains(&(mtime, hash))
         });
         // Write unioned tombstones back so downstream bucket logic
-        // and future syncs see the merged set on local. `None` for
-        // last_modified — apply path is pure.
-        crate::tombstone::write_tombstones_to_custom_data(&mut entry.custom_data, &unioned, None);
+        // and future syncs see the merged set on local, unless a list
+        // didn't parse: then local's stays as it was (see
+        // `BothSlots::parsed`). `None` for last_modified — apply path
+        // is pure.
+        if tombstones.parsed {
+            crate::tombstone::write_tombstones_to_custom_data(
+                &mut entry.custom_data,
+                &unioned,
+                None,
+            );
+        }
     }
 }
 
@@ -606,14 +744,16 @@ pub(super) fn union_attachment_tombstones_across_entries(
         let Some(&remote_entry) = remote_entries.get(&entry.id) else {
             continue;
         };
-        let local_ts =
-            crate::tombstone::parse_attachment_tombstones(&entry.custom_data).unwrap_or_default();
-        let remote_ts = crate::tombstone::parse_attachment_tombstones(&remote_entry.custom_data)
-            .unwrap_or_default();
-        if local_ts.is_empty() && remote_ts.is_empty() {
+        let tombstones: BothSlots<Vec<AttachmentTombstone>> = read_both_slots(
+            &entry.custom_data,
+            &remote_entry.custom_data,
+            ATTACHMENT_TOMBSTONE_CUSTOM_DATA_KEY,
+        );
+        if tombstones.local.is_empty() && tombstones.remote.is_empty() {
             continue;
         }
-        let unioned = crate::tombstone::union_attachment_tombstones(&local_ts, &remote_ts);
+        let unioned =
+            crate::tombstone::union_attachment_tombstones(&tombstones.local, &tombstones.remote);
         let ts_set = crate::tombstone::attachment_tombstone_set(&unioned);
         let local_mtime = entry.times.last_modification_time;
         entry.attachments.retain(|att| {
@@ -640,11 +780,15 @@ pub(super) fn union_attachment_tombstones_across_entries(
                 None => false,
             }
         });
-        crate::tombstone::write_attachment_tombstones_to_custom_data(
-            &mut entry.custom_data,
-            &unioned,
-            None,
-        );
+        // A list that didn't parse leaves local's as it was (see
+        // `BothSlots::parsed`).
+        if tombstones.parsed {
+            crate::tombstone::write_attachment_tombstones_to_custom_data(
+                &mut entry.custom_data,
+                &unioned,
+                None,
+            );
+        }
     }
 }
 
@@ -672,21 +816,31 @@ pub(super) fn union_tag_states_across_entries(local_root: &mut Group, remote: &V
         let Some(&remote_entry) = remote_entries.get(&entry.id) else {
             continue;
         };
-        let local_state = crate::tombstone::parse_tag_state(&entry.custom_data).unwrap_or_default();
-        let remote_state =
-            crate::tombstone::parse_tag_state(&remote_entry.custom_data).unwrap_or_default();
+        let states: BothSlots<TagState> = read_both_slots(
+            &entry.custom_data,
+            &remote_entry.custom_data,
+            TAG_STATE_CUSTOM_DATA_KEY,
+        );
         // Skip the rewrite when neither side has tag-state — the
         // common case. Bare scan cost.
-        if local_state.is_empty() && remote_state.is_empty() {
+        if states.local.is_empty() && states.remote.is_empty() {
             continue;
         }
-        let unioned = crate::tombstone::union_tag_states(&local_state, &remote_state);
+        let unioned = crate::tombstone::union_tag_states(&states.local, &states.remote);
         let local_mtime = entry.times.last_modification_time;
         entry.tags.retain(|tag| match unioned.remove.get(tag) {
             None => true,
             Some(rm) => strictly_after(local_mtime, rm.at),
         });
-        crate::tombstone::write_tag_state_to_custom_data(&mut entry.custom_data, &unioned, None);
+        // A state that didn't parse leaves local's as it was (see
+        // `BothSlots::parsed`).
+        if states.parsed {
+            crate::tombstone::write_tag_state_to_custom_data(
+                &mut entry.custom_data,
+                &unioned,
+                None,
+            );
+        }
     }
 }
 

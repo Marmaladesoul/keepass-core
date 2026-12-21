@@ -39,7 +39,7 @@
 
 use std::collections::HashMap;
 
-use keepass_core::model::{Entry, EntryId, Vault};
+use keepass_core::model::{Entry, EntryId, GroupId, Vault};
 
 use crate::binary_pool::BinaryPoolRemap;
 use crate::entry_merge::{AttachmentAutoResolution, Side};
@@ -64,6 +64,14 @@ use tree::{
     union_history_tombstones_across_entries, union_tombstones,
 };
 
+/// The local group standing for remote's group `id`: the same group,
+/// except that remote's root stands for local's root, whose UUID may
+/// differ. Every pass that places a remote entry or group in local's
+/// tree resolves remote's parent through this.
+pub(crate) fn in_local(id: GroupId, remote_root: GroupId, local_root: GroupId) -> GroupId {
+    if id == remote_root { local_root } else { id }
+}
+
 /// Mutate `local` in place by applying `outcome` and `resolution`'s
 /// caller-driven choices.
 ///
@@ -79,6 +87,16 @@ use tree::{
 /// `Resolution::default()` is the auto-apply incantation: when the
 /// outcome's `entry_conflicts` and `delete_edit_conflicts` buckets
 /// are empty, an empty resolution is sufficient.
+///
+/// An entry's history-tombstone, attachment-tombstone or tag-state list
+/// ([`crate::TOMBSTONE_CUSTOM_DATA_KEY`],
+/// [`crate::ATTACHMENT_TOMBSTONE_CUSTOM_DATA_KEY`],
+/// [`crate::TAG_STATE_CUSTOM_DATA_KEY`]) that doesn't parse on either
+/// side, corrupt or written by a newer version in a form this one can't
+/// read, doesn't fail the merge. It counts as empty, so what the other
+/// side's list removes is still removed, and that entry's list is left
+/// exactly as local held it: the union is not written over a list this
+/// version can't read.
 #[allow(clippy::too_many_lines)]
 pub fn apply_merge(
     local: &mut Vault,
@@ -209,7 +227,10 @@ pub fn apply_merge(
     }
 
     for new_entry in &outcome.added_on_disk {
-        let target_parent = remote.root.entry_parent(new_entry.id);
+        let target_parent = remote
+            .root
+            .entry_parent(new_entry.id)
+            .map(|gid| in_local(gid, remote.root.id, local_root.id));
         let mut to_insert = new_entry.clone();
         // `new_entry` originates from `remote`; its current-state and
         // every history snapshot's `Attachment::ref_id` references

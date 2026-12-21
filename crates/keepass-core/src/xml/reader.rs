@@ -11,6 +11,8 @@ use quick_xml::Reader;
 use quick_xml::events::Event;
 use thiserror::Error;
 
+use super::{NoCharacter, RawText};
+
 // ---------------------------------------------------------------------------
 // Error type
 // ---------------------------------------------------------------------------
@@ -69,7 +71,9 @@ impl From<quick_xml::Error> for XmlError {
 /// convention and matched exactly.
 ///
 /// Attribute-only elements (empty text) return `Some("")`. A missing path
-/// returns `None`.
+/// returns `None`. A surrogate pair written as two character references
+/// reads as the character it encodes; a character reference that names
+/// no character (a lone surrogate, a number past U+10FFFF) is dropped.
 ///
 /// # Errors
 ///
@@ -87,7 +91,7 @@ pub fn extract_text_at_path(xml: &[u8], path: &[&str]) -> Result<Option<String>,
     // index 0 once we see it; a match occurs when this stack == `path`.
     let mut stack: Vec<String> = Vec::new();
     let mut in_target = false;
-    let mut collected = String::new();
+    let mut collected = RawText::new(NoCharacter::Drop);
     let mut buf = Vec::new();
 
     loop {
@@ -100,12 +104,12 @@ pub fn extract_text_at_path(xml: &[u8], path: &[&str]) -> Result<Option<String>,
                 stack.push(name);
                 if !in_target && stack_matches(&stack, path) {
                     in_target = true;
-                    collected.clear();
+                    collected = RawText::new(NoCharacter::Drop);
                 }
             }
             Ok(Event::End(_)) => {
                 if in_target && stack_matches(&stack, path) {
-                    return Ok(Some(collected));
+                    return Ok(Some(collected.finish().0));
                 }
                 stack.pop();
             }
@@ -129,7 +133,7 @@ pub fn extract_text_at_path(xml: &[u8], path: &[&str]) -> Result<Option<String>,
                 collected.push_str(&decoded);
             }
             Ok(Event::GeneralRef(r)) if in_target => {
-                collected.push_str(&super::resolve_general_ref(r.as_ref())?);
+                collected.push_reference(super::resolve_general_ref(r.as_ref())?);
             }
             Ok(Event::CData(c)) if in_target => {
                 // CDATA is passed through verbatim (no entity decoding).

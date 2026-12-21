@@ -111,7 +111,8 @@ pub enum MergeEvent {
         name: String,
         /// Local's parent id before the move.
         local_parent: GroupId,
-        /// Remote's parent id, now applied to local.
+        /// Remote's parent id, now applied to local, in local's terms:
+        /// local's root where remote's parent is remote's root.
         remote_parent: GroupId,
     },
     /// Same shape as [`Self::GroupConcurrentMove`] but for entries.
@@ -122,7 +123,8 @@ pub enum MergeEvent {
         title: String,
         /// Local's owning group before the move.
         local_parent: GroupId,
-        /// Remote's owning group, now applied to local.
+        /// Remote's owning group, now applied to local, in local's terms:
+        /// local's root where remote's owning group is remote's root.
         remote_parent: GroupId,
     },
     /// `<Meta><HistoryMax*>` differed between sides; the spec §2.1
