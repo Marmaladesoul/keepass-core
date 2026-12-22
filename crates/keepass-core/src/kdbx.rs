@@ -35,12 +35,13 @@ use base64::engine::general_purpose::STANDARD as BASE64;
 use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq;
 
+use crate::crypto::compression::DEFAULT_LIMIT_BYTES;
 use crate::crypto::{
     CryptoError, InnerStreamCipher, KdfLimits, aes_256_cbc_decrypt, aes_256_cbc_encrypt,
-    chacha20_decrypt, chacha20_encrypt, compress, decompress, derive_cipher_key,
+    chacha20_decrypt, chacha20_encrypt, compress, decompress_with_limit, derive_cipher_key,
     derive_hmac_base_key, derive_transformed_key,
 };
-use crate::error::Error;
+use crate::error::{Error, SaveTooLarge};
 use crate::format::{
     Argon2Variant, Argon2Version, CipherId, CompressionFlags, EncryptionIv, FileSignature,
     FormatError, HASHED_BLOCK_DEFAULT_SIZE, HMAC_BLOCK_DEFAULT_SIZE, InnerBinary, InnerHeader,
@@ -56,9 +57,9 @@ use crate::model::{
 };
 use crate::protector::{FieldProtector, ProtectorError, SessionKey, open_with_key, seal_with_key};
 use crate::secret::{CompositeKey, TransformedKey};
-use crate::xml::decoder::decode_vault_checking_meta;
+use crate::xml::decoder::decode_vault_within;
 use crate::xml::{
-    decode_vault_with_cipher, encode_vault_kdbx3_with_cipher_and_header_hash,
+    MAX_STRUCTURE_BYTES, XmlError, encode_vault_kdbx3_with_cipher_and_header_hash,
     encode_vault_with_cipher,
 };
 use std::sync::Arc;
@@ -503,7 +504,7 @@ impl Kdbx<HeaderRead> {
         composite: &CompositeKey,
         clock: Box<dyn Clock>,
     ) -> Result<Kdbx<Unlocked>, Error> {
-        let mut state = do_unlock(&self.bytes, &self.state, composite)?;
+        let mut state = do_unlock(&self.bytes, &self.state, composite, ReadLimits::STANDARD)?;
         state.clock = clock;
         Ok(Kdbx {
             bytes: self.bytes,
@@ -560,7 +561,7 @@ impl Kdbx<HeaderRead> {
         clock: Box<dyn Clock>,
         protector: Option<Arc<dyn FieldProtector>>,
     ) -> Result<Kdbx<Unlocked>, Error> {
-        let mut state = do_unlock(&self.bytes, &self.state, composite)?;
+        let mut state = do_unlock(&self.bytes, &self.state, composite, ReadLimits::STANDARD)?;
         state.clock = clock;
         if let Some(p) = protector {
             state.protected_fields = wrap_vault_protected_fields(&mut state.vault, p.as_ref())?;
@@ -1643,6 +1644,18 @@ impl Kdbx<Unlocked> {
     /// TLV overflow, compression failure), or [`Error::Crypto`] on
     /// cipher / IV mismatches.
     ///
+    /// Every save is checked against what `unlock` takes before any bytes
+    /// are returned: [`Error::SaveTooLarge`] if it would come to more than
+    /// that, or the [`Error::Xml`] the decoder gave if its XML can't be read
+    /// back for another reason. The vault is left as it was, so a caller
+    /// can remove something and save again. History counts: an attachment
+    /// stays in the file while any entry version refers to it.
+    ///
+    /// A vault can be too large to save without having grown since it was
+    /// read. Another writer may have stored it in less room, above all a
+    /// KDBX3 one with compressed attachments, which this crate writes
+    /// uncompressed.
+    ///
     /// # Round-trip guarantee
     ///
     /// `kdbx.save_to_bytes()` followed by `Kdbx::open_from_bytes(...)`
@@ -1653,7 +1666,12 @@ impl Kdbx<Unlocked> {
     /// VarDictionary encoder canonicalises key order, and the outer
     /// header always emits tags in ascending numeric order.
     pub fn save_to_bytes(&self) -> Result<Vec<u8>, Error> {
-        do_save(self.signature, self.version, &self.state)
+        do_save(
+            self.signature,
+            self.version,
+            &self.state,
+            ReadLimits::STANDARD,
+        )
     }
 
     /// Insert a new [`Group`](crate::model::Group) under the parent identified by
@@ -2104,6 +2122,7 @@ fn do_unlock(
     bytes: &[u8],
     header_state: &HeaderRead,
     composite: &CompositeKey,
+    limits: ReadLimits,
 ) -> Result<Unlocked, Error> {
     let header = &header_state.header;
     let header_bytes = &bytes[..header_state.header_end];
@@ -2203,88 +2222,92 @@ fn do_unlock(
     // `<Meta><Binaries>` and are populated directly onto `vault.binaries`
     // by `decode_vault_with_cipher` — the V3 arm leaves the local empty.
     let mut binaries: Vec<Binary> = Vec::new();
-    let (xml_bytes, inner_stream_algorithm, inner_stream_key): (Vec<u8>, _, Vec<u8>) =
-        match &header.version_fields {
-            VersionFields::V3 {
-                stream_start_bytes,
-                inner_stream_algorithm,
-                protected_stream_key,
-                ..
-            } => {
-                if plaintext.len() < 32 {
-                    return Err(CryptoError::Decrypt.into());
-                }
-                let (got_sentinel, rest) = plaintext.split_at(32);
-                // Constant-time compare avoids leaking the "password correct,
-                // but ciphertext after this point is garbled" partial oracle.
-                if got_sentinel.ct_eq(&stream_start_bytes.0).unwrap_u8() == 0 {
-                    return Err(CryptoError::Decrypt.into());
-                }
-                // KDBX3 has no keyed MAC: until the hashed-block stream's
-                // per-block SHA-256 verifies (over plaintext a holder of a
-                // copy of the file cannot know), nothing proves the payload
-                // is intact. A distinct error here would tell an attacker
-                // that a doctored ciphertext decrypted to valid PKCS7
-                // padding — a CBC padding oracle that recovers the payload
-                // without the key. So every failure up to this point
-                // collapses into `Decrypt`, the same as a wrong key. (The
-                // guarantee is about the error variant, not timing: an
-                // unpad failure still returns before the sentinel and the
-                // block-stream hashes, a gap the full KDF on every unlock
-                // dwarfs.)
-                let framed = read_hashed_block_stream(rest).map_err(|_| CryptoError::Decrypt)?;
-                let decompressed = decompress(header.compression, &framed)
-                    .map_err(|_| FormatError::MalformedHeader("payload failed to decompress"))?;
-                // KDBX3 quirk: the inner-stream key on disk is hashed with
-                // SHA-256 before it becomes the Salsa20 key. KDBX4 skips
-                // this step (ChaCha20's SHA-512 derivation in
-                // InnerStreamCipher::new does the equivalent internally).
-                let hashed = Sha256::digest(protected_stream_key.0);
-                (decompressed, *inner_stream_algorithm, hashed.to_vec())
+    let (xml_bytes, inner_stream_algorithm, inner_stream_key): (Vec<u8>, _, Vec<u8>) = match &header
+        .version_fields
+    {
+        VersionFields::V3 {
+            stream_start_bytes,
+            inner_stream_algorithm,
+            protected_stream_key,
+            ..
+        } => {
+            if plaintext.len() < 32 {
+                return Err(CryptoError::Decrypt.into());
             }
-            VersionFields::V4 { .. } => {
-                let decompressed = decompress(header.compression, &plaintext)
-                    .map_err(|_| FormatError::MalformedHeader("payload failed to decompress"))?;
-                let inner = InnerHeader::parse(&decompressed)
-                    .map_err(|_| FormatError::MalformedHeader("malformed inner header"))?;
-                let xml = decompressed[inner.consumed_bytes..].to_vec();
-                // The inner-stream cipher is reserved for XML
-                // `<Value Protected="True">` payloads. KDBX4 inner-header
-                // binaries are *not* part of the keystream — they ride on
-                // disk as plaintext, with their per-binary flag byte (`0x01`
-                // for "protected") acting only as an in-memory hint to
-                // downstream consumers. Earlier revisions of this loop
-                // mistakenly XOR-ed the binaries' bytes through the cipher,
-                // which both corrupted the attachment payloads and shifted
-                // the keystream offset for every subsequent protected XML
-                // value. See kdbxweb's `readBinary` and KeePassXC's
-                // `Kdbx4Reader::readInnerHeaderField` for the same
-                // convention.
-                let mut cipher =
-                    InnerStreamCipher::new(inner.inner_stream_algorithm, &inner.inner_stream_key)
-                        .map_err(|_| CryptoError::Decrypt)?;
-                for inner_bin in inner.binaries {
-                    let protected = inner_bin.is_protected();
-                    let data = inner_bin.data;
-                    binaries.push(Binary { data, protected });
-                }
-                let mut vault = decode_vault_with_cipher(&xml, &mut cipher)?;
-                reject_kdbx4_inner_xml_binaries_pool(&vault)?;
-                vault.binaries = binaries;
-                return Ok(Unlocked {
-                    vault,
-                    outer_header: header.clone(),
-                    inner_stream: Some(InnerStreamParams {
-                        algorithm: inner.inner_stream_algorithm,
-                        key: inner.inner_stream_key,
-                    }),
-                    transformed_key: transformed,
-                    clock: Box::new(SystemClock),
-                    protector: None,
-                    protected_fields: ProtectedFieldMap::new(),
-                });
+            let (got_sentinel, rest) = plaintext.split_at(32);
+            // Constant-time compare avoids leaking the "password correct,
+            // but ciphertext after this point is garbled" partial oracle.
+            if got_sentinel.ct_eq(&stream_start_bytes.0).unwrap_u8() == 0 {
+                return Err(CryptoError::Decrypt.into());
             }
-        };
+            // KDBX3 has no keyed MAC: until the hashed-block stream's
+            // per-block SHA-256 verifies (over plaintext a holder of a
+            // copy of the file cannot know), nothing proves the payload
+            // is intact. A distinct error here would tell an attacker
+            // that a doctored ciphertext decrypted to valid PKCS7
+            // padding — a CBC padding oracle that recovers the payload
+            // without the key. So every failure up to this point
+            // collapses into `Decrypt`, the same as a wrong key. (The
+            // guarantee is about the error variant, not timing: an
+            // unpad failure still returns before the sentinel and the
+            // block-stream hashes, a gap the full KDF on every unlock
+            // dwarfs.)
+            let framed = read_hashed_block_stream(rest).map_err(|_| CryptoError::Decrypt)?;
+            let decompressed =
+                decompress_with_limit(header.compression, &framed, limits.payload)
+                    .map_err(|_| FormatError::MalformedHeader("payload failed to decompress"))?;
+            // KDBX3 quirk: the inner-stream key on disk is hashed with
+            // SHA-256 before it becomes the Salsa20 key. KDBX4 skips
+            // this step (ChaCha20's SHA-512 derivation in
+            // InnerStreamCipher::new does the equivalent internally).
+            let hashed = Sha256::digest(protected_stream_key.0);
+            (decompressed, *inner_stream_algorithm, hashed.to_vec())
+        }
+        VersionFields::V4 { .. } => {
+            let decompressed =
+                decompress_with_limit(header.compression, &plaintext, limits.payload)
+                    .map_err(|_| FormatError::MalformedHeader("payload failed to decompress"))?;
+            let inner = InnerHeader::parse(&decompressed)
+                .map_err(|_| FormatError::MalformedHeader("malformed inner header"))?;
+            let xml = decompressed[inner.consumed_bytes..].to_vec();
+            // The inner-stream cipher is reserved for XML
+            // `<Value Protected="True">` payloads. KDBX4 inner-header
+            // binaries are *not* part of the keystream — they ride on
+            // disk as plaintext, with their per-binary flag byte (`0x01`
+            // for "protected") acting only as an in-memory hint to
+            // downstream consumers. Earlier revisions of this loop
+            // mistakenly XOR-ed the binaries' bytes through the cipher,
+            // which both corrupted the attachment payloads and shifted
+            // the keystream offset for every subsequent protected XML
+            // value. See kdbxweb's `readBinary` and KeePassXC's
+            // `Kdbx4Reader::readInnerHeaderField` for the same
+            // convention.
+            let mut cipher =
+                InnerStreamCipher::new(inner.inner_stream_algorithm, &inner.inner_stream_key)
+                    .map_err(|_| CryptoError::Decrypt)?;
+            for inner_bin in inner.binaries {
+                let protected = inner_bin.is_protected();
+                let data = inner_bin.data;
+                binaries.push(Binary { data, protected });
+            }
+            let mut vault =
+                decode_vault_within::<XmlError>(&xml, &mut cipher, |_| Ok(()), limits.structure)?;
+            reject_kdbx4_inner_xml_binaries_pool(&vault)?;
+            vault.binaries = binaries;
+            return Ok(Unlocked {
+                vault,
+                outer_header: header.clone(),
+                inner_stream: Some(InnerStreamParams {
+                    algorithm: inner.inner_stream_algorithm,
+                    key: inner.inner_stream_key,
+                }),
+                transformed_key: transformed,
+                clock: Box::new(SystemClock),
+                protector: None,
+                protected_fields: ProtectedFieldMap::new(),
+            });
+        }
+    };
 
     // --- Inner-stream cipher + XML decode (KDBX3) --------------------------
     // The outer header is unauthenticated, and it supplies the inner-stream
@@ -2298,9 +2321,12 @@ fn do_unlock(
     // first.
     let mut cipher = InnerStreamCipher::new(inner_stream_algorithm, &inner_stream_key)
         .map_err(|_| CryptoError::Decrypt)?;
-    let vault = decode_vault_checking_meta(&xml_bytes, &mut cipher, |meta| {
-        verify_kdbx3_xml_header_hash(header_bytes, &meta.header_hash)
-    })?;
+    let vault = decode_vault_within(
+        &xml_bytes,
+        &mut cipher,
+        |meta| verify_kdbx3_xml_header_hash(header_bytes, &meta.header_hash),
+        limits.structure,
+    )?;
     // `vault.binaries` is already populated from `<Meta><Binaries>` by the
     // decoder. The KDBX4 arm above assigned the inner-header binaries to
     // its own short-circuited return; on this V3 path the local `binaries`
@@ -2463,7 +2489,12 @@ pub(crate) fn decode_wrapped_with_key(
 // Save pipeline — the byte-level inverse of do_unlock.
 // ---------------------------------------------------------------------------
 
-fn do_save(signature: FileSignature, version: Version, state: &Unlocked) -> Result<Vec<u8>, Error> {
+fn do_save(
+    signature: FileSignature,
+    version: Version,
+    state: &Unlocked,
+    limits: ReadLimits,
+) -> Result<Vec<u8>, Error> {
     // Save-time GC mutates a local clone of the vault so the
     // caller-visible in-memory state stays byte-stable across a save.
     // The binary-pool GC also runs eagerly inside the mutations that
@@ -2484,8 +2515,55 @@ fn do_save(signature: FileSignature, version: Version, state: &Unlocked) -> Resu
         unwrap_vault_protected_fields(&mut vault, &state.protected_fields, protector.as_ref())?;
     }
     match version {
-        Version::V3 => do_save_v3(signature, state, &vault),
-        Version::V4 => do_save_v4(signature, state, &vault),
+        Version::V3 => do_save_v3(signature, state, &vault, limits),
+        Version::V4 => do_save_v4(signature, state, &vault, limits),
+    }
+}
+
+/// The most the reader takes from a file, and so the most a save writes.
+/// Unlock and save are both handed one of these, so a limit can't come to
+/// differ between them.
+#[derive(Clone, Copy)]
+struct ReadLimits {
+    /// Bytes in the payload once decompressed: the attachments and the
+    /// XML. The XML has no separate limit here because the decoder's own,
+    /// `MAX_XML_BYTES`, is defined as the standard value of this one.
+    payload: usize,
+    /// Bytes the XML's entries, groups and other items may take in memory.
+    structure: usize,
+}
+
+impl ReadLimits {
+    const STANDARD: Self = Self {
+        payload: DEFAULT_LIMIT_BYTES,
+        structure: MAX_STRUCTURE_BYTES,
+    };
+}
+
+/// Refuse to save what [`do_unlock`] would refuse to read.
+///
+/// The XML is judged by reading it back with the reader's own decoder.
+/// Working out here what the decoder would make of it would be a second
+/// copy of that reckoning, free to drift from the first.
+fn check_readable(
+    payload: &[u8],
+    xml: &[u8],
+    inner_params: &InnerStreamParams,
+    limits: ReadLimits,
+) -> Result<(), Error> {
+    if payload.len() > limits.payload {
+        return Err(SaveTooLarge::Payload {
+            size: payload.len(),
+            limit: limits.payload,
+        }
+        .into());
+    }
+    let mut cipher = InnerStreamCipher::new(inner_params.algorithm, &inner_params.key)
+        .map_err(|_| CryptoError::Decrypt)?;
+    match decode_vault_within(xml, &mut cipher, |_| Ok(()), limits.structure) {
+        Ok(_) => Ok(()),
+        Err(XmlError::StructureTooLarge { limit }) => Err(SaveTooLarge::Structure { limit }.into()),
+        Err(e) => Err(e.into()),
     }
 }
 
@@ -2549,7 +2627,12 @@ fn fresh_save_header(header: &OuterHeader) -> Result<OuterHeader, Error> {
     Ok(out)
 }
 
-fn do_save_v4(signature: FileSignature, state: &Unlocked, vault: &Vault) -> Result<Vec<u8>, Error> {
+fn do_save_v4(
+    signature: FileSignature,
+    state: &Unlocked,
+    vault: &Vault,
+    limits: ReadLimits,
+) -> Result<Vec<u8>, Error> {
     let header_owned = fresh_save_header(&state.outer_header)?;
     let header = &header_owned;
     let inner_params = state
@@ -2618,6 +2701,8 @@ fn do_save_v4(signature: FileSignature, state: &Unlocked, vault: &Vault) -> Resu
     decompressed.extend_from_slice(&inner_header_bytes);
     decompressed.extend_from_slice(&xml_bytes);
 
+    check_readable(&decompressed, &xml_bytes, inner_params, limits)?;
+
     // --- Compress if declared --------------------------------------------
     let plaintext = compress(header.compression, &decompressed)
         .map_err(|_| FormatError::MalformedHeader("compression failed on write"))?;
@@ -2663,7 +2748,12 @@ fn do_save_v4(signature: FileSignature, state: &Unlocked, vault: &Vault) -> Resu
     Ok(out)
 }
 
-fn do_save_v3(signature: FileSignature, state: &Unlocked, vault: &Vault) -> Result<Vec<u8>, Error> {
+fn do_save_v3(
+    signature: FileSignature,
+    state: &Unlocked,
+    vault: &Vault,
+    limits: ReadLimits,
+) -> Result<Vec<u8>, Error> {
     let header_owned = fresh_save_header(&state.outer_header)?;
     let header = &header_owned;
     let inner_params = state
@@ -2730,6 +2820,9 @@ fn do_save_v3(signature: FileSignature, state: &Unlocked, vault: &Vault) -> Resu
     let xml_bytes =
         encode_vault_kdbx3_with_cipher_and_header_hash(vault, &mut inner_cipher, &header_hash_b64)?;
 
+    // The XML is the whole of a KDBX3 payload.
+    check_readable(&xml_bytes, &xml_bytes, inner_params, limits)?;
+
     // --- Compress XML (if declared) --------------------------------------
     let compressed = compress(header.compression, &xml_bytes)
         .map_err(|_| FormatError::MalformedHeader("compression failed on write"))?;
@@ -2764,6 +2857,7 @@ fn do_save_v3(signature: FileSignature, state: &Unlocked, vault: &Vault) -> Resu
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::model::FixedClock;
 
     #[test]
     fn kdbx3_xml_header_hash_accepts_absent_or_matching_and_refuses_the_rest() {
@@ -2975,5 +3069,146 @@ mod tests {
             .add_entry(original_root_id, NewEntry::new("post-swap entry"))
             .expect("add_entry post-replace");
         assert!(unlocked.vault().root.entries.iter().any(|e| e.id == new_id));
+    }
+
+    // -----------------------------------------------------------------------
+    // What a save writes, the reader reads: both hold to one `ReadLimits`.
+    // -----------------------------------------------------------------------
+
+    /// A KDBX4 and a KDBX3 fixture, unlocked, each with its key. The clock
+    /// is on a whole second, which is as fine as a saved time gets.
+    fn unlocked_fixtures() -> Vec<(Kdbx<Unlocked>, CompositeKey)> {
+        let at = "2026-04-22T10:00:00Z".parse().unwrap();
+        let fixtures = concat!(env!("CARGO_MANIFEST_DIR"), "/../../tests/fixtures/");
+        ["kdbxweb/kdbx4-basic", "keepassxc/kdbx3-basic"]
+            .into_iter()
+            .map(|name| {
+                let path = |extension| format!("{fixtures}{name}.{extension}");
+                let sidecar: serde_json::Value =
+                    serde_json::from_slice(&std::fs::read(path("json")).unwrap()).unwrap();
+                let password = sidecar["master_password"].as_str().unwrap();
+                let key = CompositeKey::from_password(password.as_bytes());
+                let kdbx = Kdbx::<Sealed>::open(path("kdbx"))
+                    .unwrap()
+                    .read_header()
+                    .unwrap()
+                    .unlock_with_clock(&key, Box::new(FixedClock(at)))
+                    .unwrap();
+                (kdbx, key)
+            })
+            .collect()
+    }
+
+    fn save_within(kdbx: &Kdbx<Unlocked>, limits: ReadLimits) -> Result<Vec<u8>, Error> {
+        do_save(kdbx.signature, kdbx.version, &kdbx.state, limits)
+    }
+
+    fn read_within(bytes: &[u8], key: &CompositeKey, limits: ReadLimits) -> Result<Vault, Error> {
+        let kdbx = Kdbx::<Sealed>::open_from_bytes(bytes.to_vec())?.read_header()?;
+        do_unlock(&kdbx.bytes, &kdbx.state, key, limits).map(|state| state.vault)
+    }
+
+    fn payload_limit(payload: usize) -> ReadLimits {
+        ReadLimits {
+            payload,
+            ..ReadLimits::STANDARD
+        }
+    }
+
+    fn structure_limit(structure: usize) -> ReadLimits {
+        ReadLimits {
+            structure,
+            ..ReadLimits::STANDARD
+        }
+    }
+
+    /// The size of the payload a save of `kdbx` writes.
+    fn payload_size(kdbx: &Kdbx<Unlocked>) -> usize {
+        match save_within(kdbx, payload_limit(0)) {
+            Err(Error::SaveTooLarge(SaveTooLarge::Payload { size, limit: 0 })) => size,
+            other => panic!("expected the payload to be refused, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_payload_is_saved_up_to_exactly_the_size_the_reader_takes() {
+        for (kdbx, key) in unlocked_fixtures() {
+            let size = payload_size(&kdbx);
+
+            let saved = save_within(&kdbx, payload_limit(size)).unwrap();
+            read_within(&saved, &key, payload_limit(size)).unwrap();
+
+            let limit = size - 1;
+            read_within(&saved, &key, payload_limit(limit)).unwrap_err();
+            let err = save_within(&kdbx, payload_limit(limit)).unwrap_err();
+            assert!(
+                matches!(err, Error::SaveTooLarge(e) if e == SaveTooLarge::Payload { size, limit }),
+                "{err:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_structure_is_saved_up_to_exactly_the_size_the_reader_takes() {
+        for (kdbx, key) in unlocked_fixtures() {
+            let saved = kdbx.save_to_bytes().unwrap();
+            // The least the reader needs for this vault.
+            let (mut refused, mut enough) = (0, ReadLimits::STANDARD.structure);
+            while enough - refused > 1 {
+                let middle = refused.midpoint(enough);
+                match save_within(&kdbx, structure_limit(middle)) {
+                    Ok(_) => enough = middle,
+                    Err(_) => refused = middle,
+                }
+            }
+
+            read_within(&saved, &key, structure_limit(enough)).unwrap();
+            read_within(&saved, &key, structure_limit(refused)).unwrap_err();
+            let err = save_within(&kdbx, structure_limit(refused)).unwrap_err();
+            assert!(
+                matches!(
+                    err,
+                    Error::SaveTooLarge(e) if e == SaveTooLarge::Structure { limit: refused }
+                ),
+                "{err:?}"
+            );
+        }
+    }
+
+    /// A refused save after a rekey leaves the vault as it was: take the
+    /// excess out and the same handle saves, under the new key.
+    #[test]
+    fn a_refused_save_leaves_a_rekeyed_vault_that_saves_once_it_fits() {
+        const EXCESS: usize = 100_000;
+        let new_key = CompositeKey::from_password(b"a new key");
+        for (mut kdbx, old_key) in unlocked_fixtures() {
+            let entry = kdbx
+                .add_entry(kdbx.vault().root.id, NewEntry::new("entry"))
+                .unwrap();
+            let limits = payload_limit(payload_size(&kdbx) + EXCESS);
+            kdbx.edit_entry(entry, HistoryPolicy::NoSnapshot, |e| {
+                e.attach("large.bin", vec![0; 2 * EXCESS], false);
+            })
+            .unwrap();
+            kdbx.rekey(&new_key).unwrap();
+
+            let before = kdbx.vault().clone();
+            let err = save_within(&kdbx, limits).unwrap_err();
+            assert!(
+                matches!(err, Error::SaveTooLarge(SaveTooLarge::Payload { .. })),
+                "{err:?}"
+            );
+            assert_eq!(kdbx.vault(), &before);
+
+            kdbx.edit_entry(entry, HistoryPolicy::NoSnapshot, |e| {
+                assert!(e.detach("large.bin"));
+            })
+            .unwrap();
+            let saved = save_within(&kdbx, limits).unwrap();
+            read_within(&saved, &old_key, limits).unwrap_err();
+            let reread = read_within(&saved, &new_key, limits).unwrap();
+            assert_eq!(reread.root, kdbx.vault().root);
+            assert_eq!(reread.binaries, kdbx.vault().binaries);
+        }
     }
 }

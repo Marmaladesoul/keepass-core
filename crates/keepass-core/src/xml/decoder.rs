@@ -168,13 +168,14 @@ pub fn decode_vault(xml: &[u8]) -> Result<Vault, XmlError> {
 /// [`XmlError::MissingElement`] if `<KeePassFile>/<Root>/<Group>` is
 /// absent, or [`XmlError::InvalidValue`] if a protected payload is not
 /// valid base64 or decrypts to non-UTF-8 bytes, or if the document is far
-/// larger, or decodes to far more, than any real vault. A missing `<Meta>` is
-/// tolerated (rare in real vaults but the decoder doesn't require it).
+/// larger than any real vault, or [`XmlError::StructureTooLarge`] if it
+/// decodes to far more than one. A missing `<Meta>` is tolerated (rare in
+/// real vaults but the decoder doesn't require it).
 pub fn decode_vault_with_cipher(
     xml: &[u8],
     cipher: &mut InnerStreamCipher,
 ) -> Result<Vault, XmlError> {
-    decode_vault_checking_meta(xml, cipher, |_| Ok::<(), XmlError>(()))
+    decode_vault_within(xml, cipher, |_| Ok(()), super::MAX_STRUCTURE_BYTES)
 }
 
 /// [`decode_vault_with_cipher`], running `check_meta` on each top-level
@@ -189,17 +190,10 @@ pub fn decode_vault_with_cipher(
 /// Every known writer emits `<Meta>` before `<Root>`. In a document
 /// that put `<Root>` first, `check_meta` would run only after the
 /// protected values in `<Root>` had been decrypted.
-pub(crate) fn decode_vault_checking_meta<E: From<XmlError>>(
-    xml: &[u8],
-    cipher: &mut InnerStreamCipher,
-    check_meta: impl FnMut(&Meta) -> Result<(), E>,
-) -> Result<Vault, E> {
-    decode_vault_within(xml, cipher, check_meta, super::MAX_STRUCTURE_BYTES)
-}
-
-/// [`decode_vault_checking_meta`], holding the decoded structure to
-/// `max_structure` bytes ([`super::MAX_STRUCTURE_BYTES`] outside tests).
-fn decode_vault_within<E: From<XmlError>>(
+///
+/// What it builds is held to `max_structure` bytes. A KDBX file is read with
+/// [`super::MAX_STRUCTURE_BYTES`], and a save checks itself with the same.
+pub(crate) fn decode_vault_within<E: From<XmlError>>(
     xml: &[u8],
     cipher: &mut InnerStreamCipher,
     mut check_meta: impl FnMut(&Meta) -> Result<(), E>,
@@ -345,17 +339,12 @@ impl<R: std::io::BufRead> BudgetedReader<R> {
     }
 
     fn charge(&mut self, bytes: usize) -> Result<(), XmlError> {
-        self.remaining =
-            self.remaining
-                .checked_sub(bytes)
-                .ok_or_else(|| XmlError::InvalidValue {
-                    element: "KeePassFile",
-                    detail: format!(
-                        "the document's entries, groups and other items take more than the \
-                         maximum of {} bytes",
-                        self.max_structure
-                    ),
-                })?;
+        self.remaining = self
+            .remaining
+            .checked_sub(bytes)
+            .ok_or(XmlError::StructureTooLarge {
+                limit: self.max_structure,
+            })?;
         Ok(())
     }
 }
@@ -3076,17 +3065,17 @@ mod tests {
   </Group></Root>
 </KeePassFile>"#;
         let mut cipher = InnerStreamCipher::None;
-        let err = decode_vault_checking_meta(xml, &mut cipher, |meta| {
-            Err(Outcome::Refused(meta.header_hash.clone()))
-        })
-        .unwrap_err();
+        let refuse = |meta: &Meta| Err(Outcome::Refused(meta.header_hash.clone()));
+        let err = decode_vault_within(xml, &mut cipher, refuse, super::super::MAX_STRUCTURE_BYTES)
+            .unwrap_err();
         assert_eq!(err, Outcome::Refused("Zm9vYmFy".to_owned()));
 
         // Control: with the check passing, the decoder does reach the
         // protected value and rejects it.
         let mut cipher = InnerStreamCipher::None;
-        let err =
-            decode_vault_checking_meta(xml, &mut cipher, |_| Ok::<(), Outcome>(())).unwrap_err();
+        let accept = |_: &Meta| Ok::<(), Outcome>(());
+        let err = decode_vault_within(xml, &mut cipher, accept, super::super::MAX_STRUCTURE_BYTES)
+            .unwrap_err();
         assert_eq!(err, Outcome::Xml);
     }
 
@@ -3437,13 +3426,7 @@ mod tests {
             let needed = COPIES * size;
             let err = decode_with_budget(&xml, needed - 1).expect_err(name);
             assert!(
-                matches!(
-                    err,
-                    XmlError::InvalidValue {
-                        element: "KeePassFile",
-                        ..
-                    }
-                ),
+                matches!(err, XmlError::StructureTooLarge { limit } if limit == needed - 1),
                 "{name}: expected the budget to refuse it, got {err:?}"
             );
             decode_with_budget(&xml, needed + AROUND)
