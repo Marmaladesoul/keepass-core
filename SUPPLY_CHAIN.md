@@ -28,9 +28,12 @@ build / test / lint matrix. All four live in
     registry. Blocks `git = "..."` or `path = "..."` overrides
     sneaking in via a malicious PR.
   - **Bans**: `openssl` / `openssl-sys` / `native-tls` are
-    explicitly denied — the RustCrypto family (pure Rust, audited,
-    in-tree) covers every primitive we need, and rustls is the
-    answer if we ever need TLS.
+    explicitly denied — the RustCrypto family (pure Rust, already in
+    the tree) covers every primitive we need, and rustls is the
+    answer if we ever need TLS. Some RustCrypto crates we use, such as
+    `aes` and `chacha20`, have had an outside security audit (in 2020, of
+    earlier versions); others,
+    such as `salsa20`, say they haven't.
   - **Wildcards** are denied; **duplicate versions** warn.
   - **Advisories**: fails on any vulnerability or yanked crate anywhere in the graph, and on unmaintained or unsound advisories for direct dependencies (cargo-deny's default `workspace` scope); unmaintained or unsound transitive crates surface only as `cargo audit` warnings.
 
