@@ -179,6 +179,7 @@ fn notes_of(side: ConflictSide) -> &'static str {
     match side {
         ConflictSide::Local => LOCAL_NOTES,
         ConflictSide::Remote => REMOTE_NOTES,
+        other => unreachable!("not a side these tests choose: {other:?}"),
     }
 }
 
@@ -246,7 +247,10 @@ fn what_isnt_compared_comes_from_the_later_edit() {
         e.auto_type.default_sequence = format!("{{{mark}}}");
         e.times.expires = true;
         e.times.expiry_time = at(20 + day);
-        e.unknown_xml = vec![UnknownElement::new(mark, format!("<{mark}/>").into_bytes())];
+        e.unknown_xml = vec![UnknownElement::new(
+            mark.into(),
+            format!("<{mark}/>").into_bytes(),
+        )];
         e
     };
     let marks = |e: &Entry| {

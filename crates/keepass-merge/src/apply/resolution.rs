@@ -29,7 +29,7 @@ use crate::resolution::{AttachmentChoice, ConflictSide, DeleteEditChoice};
 use crate::time::{later_wins, second_resolution, strictly_after};
 use crate::tombstone::{
     ATTACHMENT_TOMBSTONE_CUSTOM_DATA_KEY, AttachmentTombstone, HistoryTombstone,
-    TAG_STATE_CUSTOM_DATA_KEY, TOMBSTONE_CUSTOM_DATA_KEY, TagState, tombstone_set,
+    TAG_STATE_CUSTOM_DATA_KEY, TOMBSTONE_CUSTOM_DATA_KEY, TagState, TombstoneSet, tombstone_set,
     union_history_tombstones,
 };
 use crate::{MergeError, MergeOutcome, Resolution};
@@ -635,41 +635,15 @@ pub(super) fn build_resolved_entry(
         local_binaries,
         &ts_set,
     );
-    // Non-destructive resolution: preserve BOTH sides' pre-resolution current
-    // states in `<History>`, EXCEPT whichever became the resolved value (that
-    // side is the live entry, not history). So "keep ours" preserves *theirs*,
-    // "keep theirs" preserves *ours*, and a per-field mix preserves both — and
-    // there is never a redundant history copy of the chosen value. (Previously
-    // only local's pre-state was snapshotted, which duplicated the current value
-    // on a keep-ours resolution and silently dropped the rejected "theirs".)
-    let merged_hash = entry_content_hash(&merged, local_binaries);
     let mut local_current = conflict.local.clone();
     local_current.history.clear();
-    for snapshot in [local_current, rebound_remote_current] {
-        let snapshot_hash = entry_content_hash(&snapshot, local_binaries);
-        // The side that became the resolved value lives as `merged`, not as a
-        // history record — skip it (this is the redundant-copy fix). Only if
-        // it lives there whole: with the other side's colours or expiry, say,
-        // the history is the one place its own are left.
-        if snapshot_hash == merged_hash && same_uncompared(&merged, &snapshot) {
-            continue;
-        }
-        // Second-resolution mtime comparison, matching `build_merged_entry`
-        // and `merge_histories`: ms-stamped engine mtimes vs second-truncated
-        // KDBX round-trips would otherwise push a pre-merge snapshot alongside
-        // its already-merged twin (Bug A history bloat — see `the design notes`).
-        let snapshot_mtime = second_resolution(snapshot.times.last_modification_time);
-        if ts_set.contains(&(snapshot_mtime, snapshot_hash)) {
-            continue;
-        }
-        let already_present = combined.iter().any(|h| {
-            second_resolution(h.times.last_modification_time) == snapshot_mtime
-                && entry_content_hash(h, local_binaries) == snapshot_hash
-        });
-        if !already_present {
-            combined.push(snapshot);
-        }
-    }
+    keep_replaced_versions(
+        &mut combined,
+        &merged,
+        [local_current, rebound_remote_current],
+        local_binaries,
+        &ts_set,
+    );
     merged.history = combined;
     settle_slot(
         &mut merged.custom_data,
@@ -680,6 +654,48 @@ pub(super) fn build_resolved_entry(
         unioned_ts.is_empty(),
     );
     merged
+}
+
+/// Non-destructive resolution: preserve BOTH sides' pre-resolution current
+/// states in `<History>`, EXCEPT whichever became the resolved value (that
+/// side is the live entry, not history). So "keep ours" preserves *theirs*,
+/// "keep theirs" preserves *ours*, and a per-field mix preserves both — and
+/// there is never a redundant history copy of the chosen value. (Previously
+/// only local's pre-state was snapshotted, which duplicated the current value
+/// on a keep-ours resolution and silently dropped the rejected "theirs".)
+fn keep_replaced_versions(
+    history: &mut Vec<Entry>,
+    merged: &Entry,
+    currents: [Entry; 2],
+    local_binaries: &[Binary],
+    tombstones: &TombstoneSet,
+) {
+    let merged_hash = entry_content_hash(merged, local_binaries);
+    for snapshot in currents {
+        let snapshot_hash = entry_content_hash(&snapshot, local_binaries);
+        // The side that became the resolved value lives as `merged`, not as a
+        // history record — skip it (this is the redundant-copy fix). Only if
+        // it lives there whole: with the other side's colours or expiry, say,
+        // the history is the one place its own are left.
+        if snapshot_hash == merged_hash && same_uncompared(merged, &snapshot) {
+            continue;
+        }
+        // Second-resolution mtime comparison, matching `build_merged_entry`
+        // and `merge_histories`: ms-stamped engine mtimes vs second-truncated
+        // KDBX round-trips would otherwise push a pre-merge snapshot alongside
+        // its already-merged twin (Bug A history bloat — see `the design notes`).
+        let snapshot_mtime = second_resolution(snapshot.times.last_modification_time);
+        if tombstones.contains(&(snapshot_mtime, snapshot_hash)) {
+            continue;
+        }
+        let already_present = history.iter().any(|h| {
+            second_resolution(h.times.last_modification_time) == snapshot_mtime
+                && entry_content_hash(h, local_binaries) == snapshot_hash
+        });
+        if !already_present {
+            history.push(snapshot);
+        }
+    }
 }
 
 /// Reconcile `merged.attachments` against the per-name auto-resolutions
