@@ -1555,8 +1555,8 @@ fn is_meta_singleton_child(name: &str) -> bool {
 /// written raw, as a character reference, or as a reference that names
 /// no character; see [`legal_escaped`]. In CDATA and comments a space
 /// takes the place of each; see [`with_spaces_for_illegal_chars`]. So
-/// the encoder, which writes a capture back verbatim, never writes
-/// them. The file is never refused over one.
+/// the encoder, which writes a capture back verbatim, never writes one
+/// in any of those. The file is never refused over one.
 fn capture_unknown_subtree<R: std::io::BufRead>(
     reader: &mut BudgetedReader<R>,
     start: BytesStart<'_>,
@@ -4019,7 +4019,7 @@ mod tests {
     /// typed element once the field had a value, so the saved file held
     /// two of it and a last-wins reader saw the empty one.
     #[test]
-    fn captured_unknown_xml_leaves_out_characters_xml_does_not_allow() {
+    fn captured_unknown_xml_holds_no_character_xml_does_not_allow() {
         let xml = "<KeePassFile><Meta><Generator>G</Generator>\
             <Ext a=\"x\u{1}&#x2;y&#x263A;\">t\u{1}&#xB;&amp;&#xD83D;&#xDE00;&#xDE00;&#x110000;&#xD;\u{FFFF}u\
             <![CDATA[c\u{2}d]]><!--n\u{3}o--><In b=\"\u{4}\"/></Ext>\
@@ -4060,8 +4060,12 @@ mod tests {
         for held in [
             "<![CDATA[a]\u{1}]>b<In/>c]]>",
             "<![CDATA[a]]\u{1}>b<In/>c]]>",
+            "<![CDATA[a]\u{FFFE}\u{1}]>b<In/>c]]>",
             "<!--a-\u{1}->b<In/>c-->",
             "<!--a--\u{1}>b<In/>c-->",
+            "<!--a-\u{1}-->",
+            // Joined, these would read `<!-->` and `<!--->`, which open a
+            // comment rather than end one.
             "<!--\u{1}>b<In/>c-->",
             "<!--\u{FFFF}->b<In/>c-->",
         ] {
@@ -4078,6 +4082,7 @@ mod tests {
                 match reader.read_event_into(&mut buf).expect("well-formed") {
                     Event::Start(e) if e.name().as_ref() == b"Ext" => inside.push("start"),
                     Event::End(e) if e.name().as_ref() == b"Ext" => break,
+                    Event::Eof => panic!("no end to <Ext>: {held:?}"),
                     _ if inside.is_empty() => {}
                     Event::CData(_) | Event::Comment(_) => inside.push("held"),
                     _ => inside.push("escaped"),
