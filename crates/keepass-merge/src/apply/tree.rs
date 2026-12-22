@@ -24,7 +24,7 @@ use crate::tombstone::{
 
 use super::in_local;
 use super::resolution::apply_attachment_resolutions;
-use crate::field_access::copy_field;
+use crate::field_access::overlay_auto_resolutions;
 
 // ---------------------------------------------------------------------------
 // Group-tree LWW reconciliation
@@ -589,42 +589,18 @@ pub(super) fn build_merged_entry(
         }
         EntryWinner::Local => local.clone(),
     };
-    // Overlay per-field auto-resolutions whose side differs from the
-    // bucket winner. Without this the wholesale clone above would
-    // silently lose any field where the per-field classifier picked
-    // the other side — the "mixed-side field wins" data-loss class.
-    // `copy_field` handles both "take value" (source has the
-    // field) and "clear field" (source lacks it, for custom keys) the
-    // same way `build_resolved_entry` does for the conflict path.
     let winner_side = match winner {
         EntryWinner::Local => Side::Local,
         EntryWinner::Remote => Side::Remote,
     };
-    for (key, side) in field_resolutions {
-        if *side == winner_side {
-            continue;
-        }
-        let source = match side {
-            Side::Local => local,
-            Side::Remote => remote,
-        };
-        copy_field(&mut merged, source, key);
-    }
-    // Overlay the icon auto-resolution if the classifier picked a
-    // side different from the bucket winner. Mirrors the per-field
-    // overlay above; base icon ID is intentionally untouched (rides
-    // along with whichever side won the entry-level merge per spec
-    // rule 4). `custom_icons` pool reconciliation is the FFI / write-
-    // back layer's responsibility — out of scope for v0.1 merge.
-    if let Some(side) = icon_resolution
-        && side != winner_side
-    {
-        let source = match side {
-            Side::Local => local,
-            Side::Remote => remote,
-        };
-        merged.custom_icon_uuid = source.custom_icon_uuid;
-    }
+    overlay_auto_resolutions(
+        &mut merged,
+        winner_side,
+        local,
+        remote,
+        field_resolutions,
+        icon_resolution,
+    );
     // Apply per-attachment auto-resolutions on top of the entry-level
     // winner's clone, overriding the ride-along behaviour for the names
     // the classifier had a clear answer on.

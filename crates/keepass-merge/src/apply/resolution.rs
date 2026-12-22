@@ -18,15 +18,18 @@ use uuid::Uuid;
 use crate::binary_pool::BinaryPoolRemap;
 use crate::conflict::{AttachmentDelta, AttachmentDeltaKind, EntryConflict, FieldDeltaKind};
 use crate::entry_merge::{AttachmentAutoResolution, Side};
-use crate::field_access::{copy_field, remove_field};
+use crate::field_access::{
+    copy_field, copy_uncompared, overlay_auto_resolutions, remove_field, same_uncompared,
+};
 use crate::hash::{entry_content_hash, sha256};
 use crate::history_merge::{Lineage, merge_histories};
 use crate::or_set::{BothSlots, read_both_slots, settle_slot};
+use crate::outcome::PerEntryPlan;
 use crate::resolution::{AttachmentChoice, ConflictSide, DeleteEditChoice};
-use crate::time::{second_resolution, strictly_after};
+use crate::time::{later_wins, second_resolution, strictly_after};
 use crate::tombstone::{
     ATTACHMENT_TOMBSTONE_CUSTOM_DATA_KEY, AttachmentTombstone, HistoryTombstone,
-    TAG_STATE_CUSTOM_DATA_KEY, TOMBSTONE_CUSTOM_DATA_KEY, TagState, tombstone_set,
+    TAG_STATE_CUSTOM_DATA_KEY, TOMBSTONE_CUSTOM_DATA_KEY, TagState, TombstoneSet, tombstone_set,
     union_history_tombstones,
 };
 use crate::{MergeError, MergeOutcome, Resolution};
@@ -249,8 +252,9 @@ pub(super) fn apply_delete_edit_resolutions(
 }
 
 /// Apply each `entry_conflicts` resolution by per-field merge:
-/// clone local as the base, then overwrite the fields the caller
-/// chose `Remote` for. History merge + pre-merge snapshot per slice 5a.
+/// clone local as the base, then overwrite the fields only the remote
+/// changed and those the caller chose `Remote` for. History merge +
+/// pre-merge snapshot per slice 5a.
 pub(super) fn apply_entry_conflict_resolutions(
     local_root: &mut Group,
     outcome: &MergeOutcome,
@@ -259,6 +263,9 @@ pub(super) fn apply_entry_conflict_resolutions(
 ) {
     let empty_field_choices: HashMap<String, ConflictSide> = HashMap::new();
     let empty_attachment_choices: HashMap<String, AttachmentChoice> = HashMap::new();
+    // Only for an outcome a caller built by hand: `merge` stores a plan for
+    // every entry both sides have.
+    let no_plan = PerEntryPlan::default();
     for conflict in &outcome.entry_conflicts {
         // Validation requires entries with non-empty deltas to have a
         // resolution entry; for empty deltas it allows the key to be
@@ -271,18 +278,18 @@ pub(super) fn apply_entry_conflict_resolutions(
             .entry_attachment_choices
             .get(&conflict.entry_id)
             .unwrap_or(&empty_attachment_choices);
-        let atts_auto: &[AttachmentAutoResolution] = outcome
+        let plan = outcome
             .per_entry
             .get(&conflict.entry_id)
-            .map_or(&[], |p| p.attachment_auto_resolutions.as_slice());
+            .unwrap_or(&no_plan);
         let icon_choice = resolution
             .entry_icon_choices
             .get(&conflict.entry_id)
             .copied();
         let mut merged = build_resolved_entry(
             conflict,
+            plan,
             field_choices,
-            atts_auto,
             attachment_choices,
             icon_choice,
             remap,
@@ -483,9 +490,16 @@ pub(super) fn apply_attachment_tombstones(
     );
 }
 
-/// Build the post-resolution entry: clone the local side, apply each
-/// `Remote`-chosen field from the conflict's `remote`, then stitch in
-/// the combined history plus a pre-merge snapshot of local.
+/// Build the post-resolution entry: clone the local side, apply what the
+/// classifier settled without the caller (`plan`: what only one side
+/// changed), then each `Remote`-chosen field from the conflict's `remote`,
+/// then stitch in the combined history plus a snapshot of each side the
+/// result differs from.
+///
+/// So a resolution never loses a change the classifier saw on one side only.
+/// What it doesn't compare ([`copy_uncompared`]) comes from the side
+/// edited later, or is local's if both were edited in the same second; the
+/// other side's stays in the history.
 ///
 /// `remap` translates any history record sourced from `conflict.remote`
 /// — its `Attachment::ref_id` values index into the remote vault's
@@ -495,13 +509,29 @@ pub(super) fn apply_attachment_tombstones(
 /// in v0.1) and need no translation.
 pub(super) fn build_resolved_entry(
     conflict: &EntryConflict,
+    plan: &PerEntryPlan,
     field_choices: &HashMap<String, ConflictSide>,
-    attachment_resolutions: &[AttachmentAutoResolution],
     attachment_choices: &HashMap<String, AttachmentChoice>,
     icon_choice: Option<ConflictSide>,
     remap: &mut BinaryPoolRemap<'_>,
 ) -> Entry {
     let mut merged = conflict.local.clone();
+    // Whole seconds, as the vault file keeps: one side's time can still be
+    // the finer one it was edited at, and the other device sees it cut to the second.
+    if later_wins(
+        second_resolution(conflict.local.times.last_modification_time),
+        second_resolution(conflict.remote.times.last_modification_time),
+    ) {
+        copy_uncompared(&mut merged, &conflict.remote);
+    }
+    overlay_auto_resolutions(
+        &mut merged,
+        Side::Local,
+        &conflict.local,
+        &conflict.remote,
+        &plan.field_auto_resolutions,
+        plan.icon_auto_resolution,
+    );
 
     for delta in &conflict.field_deltas {
         let choice = field_choices
@@ -547,7 +577,7 @@ pub(super) fn build_resolved_entry(
         &mut merged,
         &conflict.local,
         &conflict.remote,
-        attachment_resolutions,
+        &plan.attachment_auto_resolutions,
         remap,
     );
 
@@ -605,39 +635,15 @@ pub(super) fn build_resolved_entry(
         local_binaries,
         &ts_set,
     );
-    // Non-destructive resolution: preserve BOTH sides' pre-resolution current
-    // states in `<History>`, EXCEPT whichever became the resolved value (that
-    // side is the live entry, not history). So "keep ours" preserves *theirs*,
-    // "keep theirs" preserves *ours*, and a per-field mix preserves both — and
-    // there is never a redundant history copy of the chosen value. (Previously
-    // only local's pre-state was snapshotted, which duplicated the current value
-    // on a keep-ours resolution and silently dropped the rejected "theirs".)
-    let merged_hash = entry_content_hash(&merged, local_binaries);
     let mut local_current = conflict.local.clone();
     local_current.history.clear();
-    for snapshot in [local_current, rebound_remote_current] {
-        let snapshot_hash = entry_content_hash(&snapshot, local_binaries);
-        // The side that became the resolved value lives as `merged`, not as a
-        // history record — skip it (this is the redundant-copy fix).
-        if snapshot_hash == merged_hash {
-            continue;
-        }
-        // Second-resolution mtime comparison, matching `build_merged_entry`
-        // and `merge_histories`: ms-stamped engine mtimes vs second-truncated
-        // KDBX round-trips would otherwise push a pre-merge snapshot alongside
-        // its already-merged twin (Bug A history bloat — see `the design notes`).
-        let snapshot_mtime = second_resolution(snapshot.times.last_modification_time);
-        if ts_set.contains(&(snapshot_mtime, snapshot_hash)) {
-            continue;
-        }
-        let already_present = combined.iter().any(|h| {
-            second_resolution(h.times.last_modification_time) == snapshot_mtime
-                && entry_content_hash(h, local_binaries) == snapshot_hash
-        });
-        if !already_present {
-            combined.push(snapshot);
-        }
-    }
+    keep_replaced_versions(
+        &mut combined,
+        &merged,
+        [local_current, rebound_remote_current],
+        local_binaries,
+        &ts_set,
+    );
     merged.history = combined;
     settle_slot(
         &mut merged.custom_data,
@@ -648,6 +654,48 @@ pub(super) fn build_resolved_entry(
         unioned_ts.is_empty(),
     );
     merged
+}
+
+/// Non-destructive resolution: preserve BOTH sides' pre-resolution current
+/// states in `<History>`, EXCEPT whichever became the resolved value (that
+/// side is the live entry, not history). So "keep ours" preserves *theirs*,
+/// "keep theirs" preserves *ours*, and a per-field mix preserves both — and
+/// there is never a redundant history copy of the chosen value. (Previously
+/// only local's pre-state was snapshotted, which duplicated the current value
+/// on a keep-ours resolution and silently dropped the rejected "theirs".)
+fn keep_replaced_versions(
+    history: &mut Vec<Entry>,
+    merged: &Entry,
+    currents: [Entry; 2],
+    local_binaries: &[Binary],
+    tombstones: &TombstoneSet,
+) {
+    let merged_hash = entry_content_hash(merged, local_binaries);
+    for snapshot in currents {
+        let snapshot_hash = entry_content_hash(&snapshot, local_binaries);
+        // The side that became the resolved value lives as `merged`, not as a
+        // history record — skip it (this is the redundant-copy fix). Only if
+        // it lives there whole: with the other side's colours or expiry, say,
+        // the history is the one place its own are left.
+        if snapshot_hash == merged_hash && same_uncompared(merged, &snapshot) {
+            continue;
+        }
+        // Second-resolution mtime comparison, matching `build_merged_entry`
+        // and `merge_histories`: ms-stamped engine mtimes vs second-truncated
+        // KDBX round-trips would otherwise push a pre-merge snapshot alongside
+        // its already-merged twin (Bug A history bloat — see `the design notes`).
+        let snapshot_mtime = second_resolution(snapshot.times.last_modification_time);
+        if tombstones.contains(&(snapshot_mtime, snapshot_hash)) {
+            continue;
+        }
+        let already_present = history.iter().any(|h| {
+            second_resolution(h.times.last_modification_time) == snapshot_mtime
+                && entry_content_hash(h, local_binaries) == snapshot_hash
+        });
+        if !already_present {
+            history.push(snapshot);
+        }
+    }
 }
 
 /// Reconcile `merged.attachments` against the per-name auto-resolutions

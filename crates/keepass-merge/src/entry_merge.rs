@@ -25,7 +25,8 @@
 //! `tags`, `attachments`, `auto_type`, `unknown_xml`, custom-icon
 //! references, group-membership, timestamps, and the entry's own
 //! `<History>` are *not* part of the comparator. They ride along with
-//! whichever side wins the entry-level merge in slice 5's apply step.
+//! whichever side wins the entry-level merge in slice 5's apply step; in a
+//! resolved conflict, `auto_type` and `unknown_xml` go with the later edit.
 //! Per-attachment / per-tag conflict surface is logged in
 //! `the design notes` for v0.1.x.
 //!
@@ -63,7 +64,7 @@ use std::collections::{BTreeSet, HashMap};
 use keepass_core::model::{Binary, Entry};
 
 use crate::conflict::{AttachmentDelta, AttachmentDeltaKind, FieldDelta, FieldDeltaKind};
-use crate::field_access::{STANDARD_FIELDS, copy_field, standard_value};
+use crate::field_access::{STANDARD_FIELDS, overlay_auto_resolutions, standard_value};
 use crate::hash::entry_content_hash;
 use crate::time::second_resolution;
 
@@ -376,8 +377,8 @@ fn resolve_no_lca(local_present: bool, remote_present: bool) -> Resolution {
 ///   dependent 3-way against a one-sided ancestor;
 /// - identical icons → no row.
 ///
-/// Base icon ID is not modelled here — per spec rule 4 it rides along
-/// silently with the chosen icon side.
+/// Base icon ID is not modelled here: it goes with the rest of what isn't
+/// compared (see [`crate::field_access::copy_uncompared`]).
 fn classify_icon(local: &Entry, remote: &Entry, out: &mut EntryMergeOutput) {
     let l = local.custom_icon_uuid;
     let r = remote.custom_icon_uuid;
@@ -998,14 +999,14 @@ pub fn classify(
     // and the 3-way-merged tag set. Side::Local resolutions are already in
     // place (we started from a clone of `local`).
     let mut merged = local.clone();
-    for (key, side) in &out.auto_resolutions {
-        if *side == Side::Remote {
-            copy_field(&mut merged, peer, key);
-        }
-    }
-    if out.icon_auto_resolution == Some(Side::Remote) {
-        merged.custom_icon_uuid = peer.custom_icon_uuid;
-    }
+    overlay_auto_resolutions(
+        &mut merged,
+        Side::Local,
+        local,
+        peer,
+        &out.auto_resolutions,
+        out.icon_auto_resolution,
+    );
     merged.tags = out.merged_tags.into_iter().collect();
 
     // Remote-side attachment winners become explicit instructions:
