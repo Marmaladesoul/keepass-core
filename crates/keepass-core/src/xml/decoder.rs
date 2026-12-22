@@ -24,8 +24,8 @@
 //! documents whose payloads are plain text (rare in real vaults).
 //!
 //! Implementation pattern: a single pass over the [`quick_xml::Reader`]
-//! event stream with a small manual state machine. No DOM allocation,
-//! constant-ish memory regardless of vault size.
+//! event stream with a small manual state machine. No DOM allocation.
+//! What the pass builds is held to a budget; see `BudgetedReader`.
 
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
@@ -48,7 +48,7 @@ use crate::model::{
     DeletedObject, Entry, EntryId, Group, GroupId, KDBX_TIMESTAMP_MIN_UNIX_SECS, MemoryProtection,
     Meta, Timestamps, UnknownElement, Vault, clamp_to_kdbx_range, is_kdbx_text_char,
     kdbx_timestamp_from_unix_secs, retain_kdbx_text,
-    types::{NameKind, UniqueNames, parse_tags},
+    types::{NameKind, UniqueNames, tags_in},
 };
 
 /// Seconds between `0001-01-01T00:00:00Z` (KeePass's epoch) and
@@ -167,7 +167,8 @@ pub fn decode_vault(xml: &[u8]) -> Result<Vault, XmlError> {
 /// Returns [`XmlError::Malformed`] on invalid XML,
 /// [`XmlError::MissingElement`] if `<KeePassFile>/<Root>/<Group>` is
 /// absent, or [`XmlError::InvalidValue`] if a protected payload is not
-/// valid base64 or decrypts to non-UTF-8 bytes. A missing `<Meta>` is
+/// valid base64 or decrypts to non-UTF-8 bytes, or if the document is far
+/// larger, or decodes to far more, than any real vault. A missing `<Meta>` is
 /// tolerated (rare in real vaults but the decoder doesn't require it).
 pub fn decode_vault_with_cipher(
     xml: &[u8],
@@ -191,11 +192,21 @@ pub fn decode_vault_with_cipher(
 pub(crate) fn decode_vault_checking_meta<E: From<XmlError>>(
     xml: &[u8],
     cipher: &mut InnerStreamCipher,
+    check_meta: impl FnMut(&Meta) -> Result<(), E>,
+) -> Result<Vault, E> {
+    decode_vault_within(xml, cipher, check_meta, super::MAX_STRUCTURE_BYTES)
+}
+
+/// [`decode_vault_checking_meta`], holding the decoded structure to
+/// `max_structure` bytes ([`super::MAX_STRUCTURE_BYTES`] outside tests).
+fn decode_vault_within<E: From<XmlError>>(
+    xml: &[u8],
+    cipher: &mut InnerStreamCipher,
     mut check_meta: impl FnMut(&Meta) -> Result<(), E>,
+    max_structure: usize,
 ) -> Result<Vault, E> {
     check_xml_size(xml, super::MAX_XML_BYTES)?;
-    let mut reader = Reader::from_reader(xml);
-    reader.config_mut().trim_text(false);
+    let mut reader = BudgetedReader::new(xml, max_structure);
 
     let mut meta = Meta::default();
     let mut root: Option<Group> = None;
@@ -210,10 +221,10 @@ pub(crate) fn decode_vault_checking_meta<E: From<XmlError>>(
 
     loop {
         match reader.read_event_into(&mut buf) {
-            Err(e) => return Err(XmlError::Malformed(e.to_string()).into()),
+            Err(e) => return Err(e.into()),
             Ok(Event::Start(e)) => {
                 let name = tag_name(&e)?;
-                stack.push(name.clone());
+                reader.keep(&mut stack, name)?;
 
                 // Dispatch top-level children of KeePassFile:
                 //   KeePassFile/Meta → read_meta
@@ -260,6 +271,93 @@ pub(crate) fn decode_vault_checking_meta<E: From<XmlError>>(
         binaries,
         deleted_objects,
     })
+}
+
+/// The XML reader every part of the decoder reads through, with the budget
+/// for what the decoder builds from it.
+///
+/// A few bytes of XML can ask for hundreds in memory: `<Entry></Entry>` is
+/// 15 bytes, an [`Entry`] over 500. So everything the decoder collects goes
+/// through [`Self::keep`], which charges its size before storing it, and
+/// the decode fails once `max_structure` bytes are spent. Text isn't
+/// charged as long as it takes no more room than the XML it came from,
+/// which has a limit of its own ([`super::MAX_XML_BYTES`]). Where cleaning
+/// text can make it longer ([`read_key`], [`Self::charge_escapes`]), the
+/// growth is.
+struct BudgetedReader<R> {
+    inner: Reader<R>,
+    max_structure: usize,
+    /// What is left of `max_structure`.
+    remaining: usize,
+    /// How many elements are open.
+    depth: usize,
+    /// The most elements that have been open at once.
+    deepest: usize,
+}
+
+impl<R: std::io::BufRead> BudgetedReader<R> {
+    fn new(xml: R, max_structure: usize) -> Self {
+        let mut inner = Reader::from_reader(xml);
+        inner.config_mut().trim_text(false);
+        Self {
+            inner,
+            max_structure,
+            remaining: max_structure,
+            depth: 0,
+            deepest: 0,
+        }
+    }
+
+    /// The next event. Each new depth of nesting is charged the offset
+    /// `quick_xml` keeps for every element that is open.
+    fn read_event_into<'b>(&mut self, buf: &'b mut Vec<u8>) -> Result<Event<'b>, XmlError> {
+        let event = self
+            .inner
+            .read_event_into(buf)
+            .map_err(|e| XmlError::Malformed(e.to_string()))?;
+        match event {
+            Event::Start(_) => {
+                self.depth += 1;
+                if self.depth > self.deepest {
+                    self.deepest = self.depth;
+                    self.charge(size_of::<usize>())?;
+                }
+            }
+            // `quick_xml` refuses an end tag that closes nothing.
+            Event::End(_) => self.depth -= 1,
+            _ => {}
+        }
+        Ok(event)
+    }
+
+    /// Add `item` to `list`, charging its size.
+    fn keep<T>(&mut self, list: &mut Vec<T>, item: T) -> Result<(), XmlError> {
+        self.charge(size_of::<T>())?;
+        list.push(item);
+        Ok(())
+    }
+
+    /// Charge what writing every `c` in `text` as `escape` adds. Called
+    /// before doing so, by everything here that escapes text.
+    fn charge_escapes(&mut self, text: &str, c: char, escape: &str) -> Result<(), XmlError> {
+        let growth = escape.len() - c.len_utf8();
+        self.charge(text.matches(c).count().saturating_mul(growth))
+    }
+
+    fn charge(&mut self, bytes: usize) -> Result<(), XmlError> {
+        self.remaining =
+            self.remaining
+                .checked_sub(bytes)
+                .ok_or_else(|| XmlError::InvalidValue {
+                    element: "KeePassFile",
+                    detail: format!(
+                        "the document's entries, groups and other items take more than the \
+                         maximum of {} bytes",
+                        self.max_structure
+                    ),
+                })?;
+        Ok(())
+    }
 }
 
 /// Refuse a document whose XML, apart from its KDBX3 attachment pool,
@@ -478,7 +576,7 @@ fn derived_id(domain: &[u8], id: Uuid, occurrence: u64) -> Uuid {
 /// see [`super::MAX_GROUP_DEPTH`].
 #[allow(clippy::too_many_lines)]
 fn read_group<R: std::io::BufRead>(
-    reader: &mut Reader<R>,
+    reader: &mut BudgetedReader<R>,
     buf: &mut Vec<u8>,
     cipher: &mut InnerStreamCipher,
     depth_remaining: u32,
@@ -516,14 +614,14 @@ fn read_group<R: std::io::BufRead>(
 
     loop {
         match reader.read_event_into(buf) {
-            Err(e) => return Err(XmlError::Malformed(e.to_string())),
+            Err(e) => return Err(e),
             Ok(Event::Start(e)) => {
                 let name = tag_name(&e)?;
                 if depth == 0 {
                     match name.as_str() {
                         "Group" => {
                             let child = read_group(reader, buf, cipher, depth_remaining - 1)?;
-                            group.groups.push(child);
+                            reader.keep(&mut group.groups, child)?;
                             // read_group consumed the full nested block
                             // up through its closing </Group>; depth
                             // stays at 0 for us.
@@ -531,7 +629,7 @@ fn read_group<R: std::io::BufRead>(
                         }
                         "Entry" => {
                             let entry = read_entry(reader, buf, cipher, EntryKind::Live)?;
-                            group.entries.push(entry);
+                            reader.keep(&mut group.entries, entry)?;
                             continue;
                         }
                         "UUID" => {
@@ -616,7 +714,7 @@ fn read_group<R: std::io::BufRead>(
                             // for round-trip. See `capture_unknown_subtree`
                             // for the fidelity contract.
                             let unknown = capture_unknown_subtree(reader, e)?;
-                            group.unknown_xml.push(unknown);
+                            reader.keep(&mut group.unknown_xml, unknown)?;
                             continue;
                         }
                     }
@@ -636,8 +734,8 @@ fn read_group<R: std::io::BufRead>(
             Ok(Event::Empty(e)) if depth == 0 => {
                 let name = tag_name(&e)?;
                 if !is_group_singleton_child(&name) {
-                    let unknown = capture_unknown_empty(e)?;
-                    group.unknown_xml.push(unknown);
+                    let unknown = capture_unknown_empty(reader, e)?;
+                    reader.keep(&mut group.unknown_xml, unknown)?;
                 }
             }
             Ok(Event::End(_)) => {
@@ -671,7 +769,7 @@ fn read_group<R: std::io::BufRead>(
 // clarity gain. The function body is still readable top-to-bottom.
 #[allow(clippy::too_many_lines)]
 fn read_entry<R: std::io::BufRead>(
-    reader: &mut Reader<R>,
+    reader: &mut BudgetedReader<R>,
     buf: &mut Vec<u8>,
     cipher: &mut InnerStreamCipher,
     kind: EntryKind,
@@ -708,7 +806,7 @@ fn read_entry<R: std::io::BufRead>(
 
     loop {
         match reader.read_event_into(buf) {
-            Err(e) => return Err(XmlError::Malformed(e.to_string())),
+            Err(e) => return Err(e),
             Ok(Event::Start(e)) => {
                 let name = tag_name(&e)?;
                 if depth == 0 {
@@ -724,14 +822,17 @@ fn read_entry<R: std::io::BufRead>(
                                 // A replaced key holds U+FFFD, so it is
                                 // never a standard field name and
                                 // `assign_well_known_field` pushes it.
-                                replaced_keys.push((entry.custom_fields.len(), written));
+                                reader.keep(
+                                    &mut replaced_keys,
+                                    (entry.custom_fields.len(), written),
+                                )?;
                             }
-                            assign_well_known_field(&mut entry, &key.key, value, protected);
+                            assign_well_known_field(reader, &mut entry, key.key, value, protected)?;
                             continue;
                         }
                         "Binary" => {
                             if let Some(att) = read_binary_kv(reader, buf)? {
-                                entry.attachments.push(att);
+                                reader.keep(&mut entry.attachments, att)?;
                             }
                             continue;
                         }
@@ -741,7 +842,10 @@ fn read_entry<R: std::io::BufRead>(
                         }
                         "Tags" => {
                             let raw = read_text(reader, buf)?;
-                            entry.tags = parse_tags(&raw);
+                            entry.tags = Vec::new();
+                            for tag in tags_in(&raw) {
+                                reader.keep(&mut entry.tags, tag.to_owned())?;
+                            }
                             continue;
                         }
                         "ForegroundColor" => {
@@ -825,7 +929,7 @@ fn read_entry<R: std::io::BufRead>(
                             // stays in sync because `capture_unknown_subtree`
                             // does not invoke the cipher.
                             let unknown = capture_unknown_subtree(reader, e)?;
-                            entry.unknown_xml.push(unknown);
+                            reader.keep(&mut entry.unknown_xml, unknown)?;
                             continue;
                         }
                     }
@@ -841,8 +945,8 @@ fn read_entry<R: std::io::BufRead>(
             Ok(Event::Empty(e)) if depth == 0 => {
                 let name = tag_name(&e)?;
                 if !is_entry_singleton_child(&name) {
-                    let unknown = capture_unknown_empty(e)?;
-                    entry.unknown_xml.push(unknown);
+                    let unknown = capture_unknown_empty(reader, e)?;
+                    reader.keep(&mut entry.unknown_xml, unknown)?;
                 }
             }
             Ok(Event::End(_)) => {
@@ -906,12 +1010,12 @@ fn nested_history_error() -> XmlError {
 /// holds any element (see [`nested_history_error`]). Reads no entry, so it
 /// never recurses.
 fn skip_empty_history<R: std::io::BufRead>(
-    reader: &mut Reader<R>,
+    reader: &mut BudgetedReader<R>,
     buf: &mut Vec<u8>,
 ) -> Result<(), XmlError> {
     loop {
         match reader.read_event_into(buf) {
-            Err(e) => return Err(XmlError::Malformed(e.to_string())),
+            Err(e) => return Err(e),
             Ok(Event::Start(_) | Event::Empty(_)) => return Err(nested_history_error()),
             Ok(Event::End(_)) => return Ok(()),
             Ok(Event::Eof) => {
@@ -931,7 +1035,7 @@ fn skip_empty_history<R: std::io::BufRead>(
 /// A snapshot whose own `<History>` isn't empty is refused with
 /// [`XmlError::Malformed`]; see [`nested_history_error`].
 fn read_history_entries<R: std::io::BufRead>(
-    reader: &mut Reader<R>,
+    reader: &mut BudgetedReader<R>,
     buf: &mut Vec<u8>,
     cipher: &mut InnerStreamCipher,
 ) -> Result<Vec<Entry>, XmlError> {
@@ -939,11 +1043,12 @@ fn read_history_entries<R: std::io::BufRead>(
     let mut depth: i32 = 0;
     loop {
         match reader.read_event_into(buf) {
-            Err(e) => return Err(XmlError::Malformed(e.to_string())),
+            Err(e) => return Err(e),
             Ok(Event::Start(e)) => {
                 let name = tag_name(&e)?;
                 if depth == 0 && name == "Entry" {
-                    snapshots.push(read_entry(reader, buf, cipher, EntryKind::HistorySnapshot)?);
+                    let snapshot = read_entry(reader, buf, cipher, EntryKind::HistorySnapshot)?;
+                    reader.keep(&mut snapshots, snapshot)?;
                     continue;
                 }
                 depth += 1;
@@ -971,7 +1076,7 @@ fn read_history_entries<R: std::io::BufRead>(
 /// still set so downstream consumers know the field was stored as a
 /// secret.
 fn read_string_kv<R: std::io::BufRead>(
-    reader: &mut Reader<R>,
+    reader: &mut BudgetedReader<R>,
     buf: &mut Vec<u8>,
     cipher: &mut InnerStreamCipher,
 ) -> Result<(ReadKey, String, bool), XmlError> {
@@ -985,7 +1090,7 @@ fn read_string_kv<R: std::io::BufRead>(
     let mut depth: i32 = 0;
     loop {
         match reader.read_event_into(buf) {
-            Err(e) => return Err(XmlError::Malformed(e.to_string())),
+            Err(e) => return Err(e),
             Ok(Event::Start(e)) => {
                 let name = tag_name(&e)?;
                 if depth == 0 {
@@ -1044,7 +1149,7 @@ fn read_string_kv<R: std::io::BufRead>(
 /// elements — some writers emit leftover `<Binary/>` placeholders,
 /// and we'd rather silently drop them than fail the whole decode.
 fn read_binary_kv<R: std::io::BufRead>(
-    reader: &mut Reader<R>,
+    reader: &mut BudgetedReader<R>,
     buf: &mut Vec<u8>,
 ) -> Result<Option<Attachment>, XmlError> {
     let mut key: Option<String> = None;
@@ -1053,7 +1158,7 @@ fn read_binary_kv<R: std::io::BufRead>(
 
     loop {
         match reader.read_event_into(buf) {
-            Err(e) => return Err(XmlError::Malformed(e.to_string())),
+            Err(e) => return Err(e),
             Ok(Event::Start(e)) => {
                 let name = tag_name(&e)?;
                 if depth == 0 {
@@ -1169,23 +1274,33 @@ fn decrypt_protected_value(raw: &str, cipher: &mut InnerStreamCipher) -> Result<
 /// always writes them plain, so this is what a save and reopen reads
 /// back, and the model matches it either way. The password and protected
 /// custom fields are written protected and keep every character.
-fn assign_well_known_field(entry: &mut Entry, key: &str, value: String, protected: bool) {
+fn assign_well_known_field<R: std::io::BufRead>(
+    reader: &mut BudgetedReader<R>,
+    entry: &mut Entry,
+    key: String,
+    value: String,
+    protected: bool,
+) -> Result<(), XmlError> {
     let plain_written = |mut value: String| {
         retain_kdbx_text(&mut value);
         value
     };
-    match key {
+    match key.as_str() {
         "Title" => entry.title = plain_written(value),
         "UserName" => entry.username = plain_written(value),
         "Password" => entry.password = value,
         "URL" => entry.url = plain_written(value),
         "Notes" => entry.notes = plain_written(value),
-        _ => entry.custom_fields.push(CustomField {
-            key: key.to_owned(),
-            value,
-            protected,
-        }),
+        _ => {
+            let field = CustomField {
+                key,
+                value,
+                protected,
+            };
+            reader.keep(&mut entry.custom_fields, field)?;
+        }
     }
+    Ok(())
 }
 
 // ---------------------------------------------------------------------------
@@ -1215,7 +1330,7 @@ fn assign_well_known_field(entry: &mut Entry, key: &str, value: String, protecte
 /// plaintext. A character reference that names no character (see
 /// [`NoCharacter`]) is dropped too.
 fn read_text<R: std::io::BufRead>(
-    reader: &mut Reader<R>,
+    reader: &mut BudgetedReader<R>,
     buf: &mut Vec<u8>,
 ) -> Result<String, XmlError> {
     let (mut text, _) = read_raw_text(reader, buf, NoCharacter::Drop)?;
@@ -1243,7 +1358,7 @@ struct ReadKey {
 /// normalised. Two keys can still be equal once replaced: see
 /// [`make_keys_unique`].
 fn read_key<R: std::io::BufRead>(
-    reader: &mut Reader<R>,
+    reader: &mut BudgetedReader<R>,
     buf: &mut Vec<u8>,
 ) -> Result<ReadKey, XmlError> {
     let (written, named_no_character) = read_raw_text(reader, buf, NoCharacter::Replace)?;
@@ -1252,16 +1367,17 @@ fn read_key<R: std::io::BufRead>(
         retain_kdbx_text(&mut key);
         return Ok(ReadKey { key, written: None });
     }
-    let mut key: String = written
-        .chars()
-        .map(|c| {
-            if is_kdbx_text_char(c) {
-                c
-            } else {
-                char::REPLACEMENT_CHARACTER
-            }
-        })
-        .collect();
+    let replace = |c| {
+        if is_kdbx_text_char(c) {
+            c
+        } else {
+            char::REPLACEMENT_CHARACTER
+        }
+    };
+    // Kept as well as `written`, and a replacement can take three times the
+    // room of the character it replaces.
+    reader.charge(written.chars().map(|c| replace(c).len_utf8()).sum())?;
+    let mut key: String = written.chars().map(replace).collect();
     retain_kdbx_text(&mut key);
     Ok(ReadKey {
         key,
@@ -1315,7 +1431,7 @@ fn make_keys_unique<T>(
 /// text, and whether a character reference in it named no character
 /// (written as `no_character` says).
 fn read_raw_text<R: std::io::BufRead>(
-    reader: &mut Reader<R>,
+    reader: &mut BudgetedReader<R>,
     buf: &mut Vec<u8>,
     no_character: NoCharacter,
 ) -> Result<(String, bool), XmlError> {
@@ -1323,7 +1439,7 @@ fn read_raw_text<R: std::io::BufRead>(
     let mut depth: i32 = 0;
     loop {
         match reader.read_event_into(buf) {
-            Err(e) => return Err(XmlError::Malformed(e.to_string())),
+            Err(e) => return Err(e),
             Ok(Event::Start(_)) => depth += 1,
             Ok(Event::End(_)) => {
                 if depth == 0 {
@@ -1452,7 +1568,7 @@ fn is_meta_singleton_child(name: &str) -> bool {
 /// So the encoder, which writes a capture back verbatim, never writes
 /// them. The file is never refused over one.
 fn capture_unknown_subtree<R: std::io::BufRead>(
-    reader: &mut Reader<R>,
+    reader: &mut BudgetedReader<R>,
     start: BytesStart<'_>,
 ) -> Result<UnknownElement, XmlError> {
     let tag = tag_name(&start)?;
@@ -1461,16 +1577,14 @@ fn capture_unknown_subtree<R: std::io::BufRead>(
         out.write_event(event)
             .map_err(|e| XmlError::Malformed(e.to_string()))
     };
-    write(&mut out, Event::Start(legal_start(start)))?;
+    write(&mut out, Event::Start(legal_start(reader, start)?))?;
     let mut depth: i32 = 0;
     let mut inner_buf = Vec::new();
     // Text and references as written, joined so a surrogate pair split
     // across two references can be read whole; see `legal_escaped`.
     let mut text_run = String::new();
     loop {
-        let event = reader
-            .read_event_into(&mut inner_buf)
-            .map_err(|e| XmlError::Malformed(e.to_string()))?;
+        let event = reader.read_event_into(&mut inner_buf)?;
         match event {
             Event::Text(t) => {
                 text_run.push_str(&t.decode().map_err(|e| XmlError::Malformed(e.to_string()))?);
@@ -1491,14 +1605,14 @@ fn capture_unknown_subtree<R: std::io::BufRead>(
             _ => {}
         }
         if !text_run.is_empty() {
-            let legal = legal_escaped(&text_run).into_owned();
+            let legal = legal_escaped(reader, &text_run)?.into_owned();
             write(&mut out, Event::Text(BytesText::from_escaped(legal)))?;
             text_run.clear();
         }
         match event {
             Event::Start(e) => {
                 depth += 1;
-                write(&mut out, Event::Start(legal_start(e)))?;
+                write(&mut out, Event::Start(legal_start(reader, e)?))?;
             }
             Event::End(e) => {
                 write(&mut out, Event::End(e))?;
@@ -1507,7 +1621,7 @@ fn capture_unknown_subtree<R: std::io::BufRead>(
                 }
                 depth -= 1;
             }
-            Event::Empty(e) => write(&mut out, Event::Empty(legal_start(e)))?,
+            Event::Empty(e) => write(&mut out, Event::Empty(legal_start(reader, e)?))?,
             Event::CData(t) => {
                 let text = t.decode().map_err(|e| XmlError::Malformed(e.to_string()))?;
                 let legal = without_illegal_chars(&text).into_owned();
@@ -1540,10 +1654,13 @@ fn capture_unknown_subtree<R: std::io::BufRead>(
 ///
 /// Same fidelity contract as the subtree capture: structural, not
 /// byte-exact, and without characters XML doesn't allow.
-fn capture_unknown_empty(start: BytesStart<'_>) -> Result<UnknownElement, XmlError> {
+fn capture_unknown_empty<R: std::io::BufRead>(
+    reader: &mut BudgetedReader<R>,
+    start: BytesStart<'_>,
+) -> Result<UnknownElement, XmlError> {
     let tag = tag_name(&start)?;
     let mut out = quick_xml::Writer::new(std::io::Cursor::new(Vec::new()));
-    out.write_event(Event::Empty(legal_start(start)))
+    out.write_event(Event::Empty(legal_start(reader, start)?))
         .map_err(|e| XmlError::Malformed(e.to_string()))?;
     Ok(UnknownElement {
         tag,
@@ -1559,39 +1676,59 @@ fn capture_unknown_empty(start: BytesStart<'_>) -> Result<UnknownElement, XmlErr
 /// `"`, so that is written as `&quot;` (and a raw `<`, which no attribute
 /// value may hold, as `&lt;`) or the saved file wouldn't open.
 ///
-/// Attributes this can't parse are kept as written: an unknown element's
-/// attributes are opaque here, and refusing the file over one would be
-/// out of all proportion.
-fn legal_start(start: BytesStart<'_>) -> BytesStart<'_> {
-    let is_legal = |start: &BytesStart<'_>| {
-        start.attributes().with_checks(false).all(|attr| {
-            attr.ok().is_none_or(|a| {
-                std::str::from_utf8(&a.value).map_or(true, |value| {
-                    matches!(legal_escaped(value), Cow::Borrowed(_))
-                })
-            })
-        })
+/// A tag this can't read (attributes it can't parse, or a name or value
+/// that isn't UTF-8) is kept as written: an unknown element's tag is
+/// opaque here, and refusing the file over one would be out of all
+/// proportion.
+fn legal_start<'a, R: std::io::BufRead>(
+    reader: &mut BudgetedReader<R>,
+    start: BytesStart<'a>,
+) -> Result<BytesStart<'a>, XmlError> {
+    Ok(rebuilt_start(reader, &start)?.unwrap_or(start))
+}
+
+/// `start` rebuilt for [`legal_start`], or `None` if it is to be kept as
+/// written. One attribute at a time: a list of them would outgrow the tag.
+fn rebuilt_start<R: std::io::BufRead>(
+    reader: &mut BudgetedReader<R>,
+    start: &BytesStart<'_>,
+) -> Result<Option<BytesStart<'static>>, XmlError> {
+    let Ok(name) = std::str::from_utf8(start.name().into_inner()) else {
+        return Ok(None);
     };
-    if is_legal(&start) {
-        return start;
-    }
-    let mut cleaned = BytesStart::new(String::from_utf8_lossy(start.name().as_ref()).into_owned());
+    let mut rebuilt = BytesStart::new(name.to_owned());
+    let mut is_needed = false;
     for attr in start.attributes().with_checks(false) {
         let Ok(attr) = attr else {
-            return start;
+            return Ok(None);
         };
         let Ok(value) = std::str::from_utf8(&attr.value) else {
-            return start;
+            return Ok(None);
         };
-        let value = legal_escaped(value)
-            .replace('"', "&quot;")
-            .replace('<', "&lt;");
-        cleaned.push_attribute(Attribute {
+        let legal = legal_escaped(reader, value)?;
+        is_needed |= matches!(legal, Cow::Owned(_));
+        let value = escape_char(reader, legal, '"', "&quot;")?;
+        let value = escape_char(reader, value, '<', "&lt;")?;
+        rebuilt.push_attribute(Attribute {
             key: attr.key,
-            value: Cow::Owned(value.into_bytes()),
+            value: Cow::Borrowed(value.as_bytes()),
         });
     }
-    cleaned
+    Ok(is_needed.then_some(rebuilt))
+}
+
+/// `text` with every `c` written as `escape`, the growth charged first.
+fn escape_char<'t, R: std::io::BufRead>(
+    reader: &mut BudgetedReader<R>,
+    text: Cow<'t, str>,
+    c: char,
+    escape: &str,
+) -> Result<Cow<'t, str>, XmlError> {
+    if !text.contains(c) {
+        return Ok(text);
+    }
+    reader.charge_escapes(&text, c, escape)?;
+    Ok(Cow::Owned(text.replace(c, escape)))
 }
 
 /// `escaped`, XML text or an attribute value as written (references not
@@ -1610,10 +1747,18 @@ fn legal_start(start: BytesStart<'_>) -> BytesStart<'_> {
 /// an entity name the decoder doesn't know. A bare `&`, one that starts
 /// no reference, is written as `&amp;`, so nothing after it can make it
 /// one. Borrowed when nothing was left out or escaped.
-fn legal_escaped(escaped: &str) -> Cow<'_, str> {
+///
+/// Every `&` is charged as if it were bare, before any is escaped.
+fn legal_escaped<'t, R: std::io::BufRead>(
+    reader: &mut BudgetedReader<R>,
+    escaped: &'t str,
+) -> Result<Cow<'t, str>, XmlError> {
+    /// How a bare `&` is written.
+    const AMPERSAND: &str = "&amp;";
     if !escaped.contains('&') {
-        return without_illegal_chars(escaped);
+        return Ok(without_illegal_chars(escaped));
     }
+    reader.charge_escapes(escaped, '&', AMPERSAND)?;
     let mut out = String::with_capacity(escaped.len());
     let mut high_surrogate = None;
     let mut rest = escaped;
@@ -1627,7 +1772,7 @@ fn legal_escaped(escaped: &str) -> Cow<'_, str> {
             rest = &rest[c.len_utf8()..];
             high_surrogate = None;
             if c == '&' {
-                out.push_str("&amp;");
+                out.push_str(AMPERSAND);
             } else if is_kdbx_text_char(c) {
                 out.push(c);
             }
@@ -1660,11 +1805,11 @@ fn legal_escaped(escaped: &str) -> Cow<'_, str> {
             }
         }
     }
-    if out == escaped {
+    Ok(if out == escaped {
         Cow::Borrowed(escaped)
     } else {
         Cow::Owned(out)
-    }
+    })
 }
 
 /// The reference `rest` starts with, `&` through `;`, if it starts with
@@ -1749,19 +1894,19 @@ fn has_protected_attribute(e: &BytesStart<'_>) -> Result<bool, XmlError> {
 /// [`read_one_deleted_object`]); unknown children directly under
 /// `<DeletedObjects>` are still ignored.
 fn read_deleted_objects<R: std::io::BufRead>(
-    reader: &mut Reader<R>,
+    reader: &mut BudgetedReader<R>,
     buf: &mut Vec<u8>,
 ) -> Result<Vec<DeletedObject>, XmlError> {
     let mut out = Vec::new();
     let mut depth: i32 = 0;
     loop {
         match reader.read_event_into(buf) {
-            Err(e) => return Err(XmlError::Malformed(e.to_string())),
+            Err(e) => return Err(e),
             Ok(Event::Start(e)) => {
                 let name = tag_name(&e)?;
                 if depth == 0 && name == "DeletedObject" {
                     if let Some(obj) = read_one_deleted_object(reader, buf)? {
-                        out.push(obj);
+                        reader.keep(&mut out, obj)?;
                     }
                     continue;
                 }
@@ -1791,7 +1936,7 @@ fn read_deleted_objects<R: std::io::BufRead>(
 /// into [`DeletedObject::unknown_xml`], so a foreign writer's additions
 /// travel with a tombstone that does carry a UUID.
 fn read_one_deleted_object<R: std::io::BufRead>(
-    reader: &mut Reader<R>,
+    reader: &mut BudgetedReader<R>,
     buf: &mut Vec<u8>,
 ) -> Result<Option<DeletedObject>, XmlError> {
     let mut uuid: Option<Uuid> = None;
@@ -1800,7 +1945,7 @@ fn read_one_deleted_object<R: std::io::BufRead>(
     let mut depth: i32 = 0;
     loop {
         match reader.read_event_into(buf) {
-            Err(e) => return Err(XmlError::Malformed(e.to_string())),
+            Err(e) => return Err(e),
             Ok(Event::Start(e)) => {
                 let name = tag_name(&e)?;
                 if depth == 0 {
@@ -1820,7 +1965,7 @@ fn read_one_deleted_object<R: std::io::BufRead>(
                             // Unknown child of <DeletedObject> — capture
                             // verbatim for round-trip.
                             let unknown = capture_unknown_subtree(reader, e)?;
-                            unknown_xml.push(unknown);
+                            reader.keep(&mut unknown_xml, unknown)?;
                         }
                     }
                     continue;
@@ -1832,8 +1977,8 @@ fn read_one_deleted_object<R: std::io::BufRead>(
             Ok(Event::Empty(e)) if depth == 0 => {
                 let name = tag_name(&e)?;
                 if !matches!(name.as_str(), "UUID" | "DeletionTime") {
-                    let unknown = capture_unknown_empty(e)?;
-                    unknown_xml.push(unknown);
+                    let unknown = capture_unknown_empty(reader, e)?;
+                    reader.keep(&mut unknown_xml, unknown)?;
                 }
             }
             Ok(Event::End(_)) => {
@@ -1863,7 +2008,7 @@ fn read_one_deleted_object<R: std::io::BufRead>(
 /// and version-dependent set of Meta children; we surface only the
 /// fields we currently model.
 fn read_meta<R: std::io::BufRead>(
-    reader: &mut Reader<R>,
+    reader: &mut BudgetedReader<R>,
     buf: &mut Vec<u8>,
     binaries: &mut Vec<Binary>,
 ) -> Result<Meta, XmlError> {
@@ -1875,7 +2020,7 @@ fn read_meta<R: std::io::BufRead>(
 
     loop {
         match reader.read_event_into(buf) {
-            Err(e) => return Err(XmlError::Malformed(e.to_string())),
+            Err(e) => return Err(e),
             Ok(Event::Start(e)) => {
                 let name = tag_name(&e)?;
                 if depth == 0 {
@@ -1915,7 +2060,7 @@ fn read_meta<R: std::io::BufRead>(
                     // we don't know its shape (scalar, struct, repeated
                     // element).
                     let unknown = capture_unknown_subtree(reader, e)?;
-                    meta.unknown_xml.push(unknown);
+                    reader.keep(&mut meta.unknown_xml, unknown)?;
                     continue;
                 }
                 depth += 1;
@@ -1925,8 +2070,8 @@ fn read_meta<R: std::io::BufRead>(
             Ok(Event::Empty(e)) if depth == 0 => {
                 let name = tag_name(&e)?;
                 if !is_meta_singleton_child(&name) {
-                    let unknown = capture_unknown_empty(e)?;
-                    meta.unknown_xml.push(unknown);
+                    let unknown = capture_unknown_empty(reader, e)?;
+                    reader.keep(&mut meta.unknown_xml, unknown)?;
                 }
             }
             Ok(Event::End(_)) => {
@@ -1959,14 +2104,14 @@ fn read_meta<R: std::io::BufRead>(
 /// [`AutoType::unknown_xml`] so a foreign writer's additions survive a
 /// read → save round-trip.
 fn read_auto_type<R: std::io::BufRead>(
-    reader: &mut Reader<R>,
+    reader: &mut BudgetedReader<R>,
     buf: &mut Vec<u8>,
 ) -> Result<AutoType, XmlError> {
     let mut at = AutoType::default();
     let mut depth: i32 = 0;
     loop {
         match reader.read_event_into(buf) {
-            Err(e) => return Err(XmlError::Malformed(e.to_string())),
+            Err(e) => return Err(e),
             Ok(Event::Start(e)) => {
                 let name = tag_name(&e)?;
                 if depth == 0 {
@@ -1977,7 +2122,7 @@ fn read_auto_type<R: std::io::BufRead>(
                     match name.as_str() {
                         "Association" => {
                             if let Some(assoc) = read_auto_type_association(reader, buf)? {
-                                at.associations.push(assoc);
+                                reader.keep(&mut at.associations, assoc)?;
                             }
                         }
                         "Enabled" => {
@@ -1995,7 +2140,7 @@ fn read_auto_type<R: std::io::BufRead>(
                             // verbatim for round-trip. See
                             // `capture_unknown_subtree`.
                             let unknown = capture_unknown_subtree(reader, e)?;
-                            at.unknown_xml.push(unknown);
+                            reader.keep(&mut at.unknown_xml, unknown)?;
                         }
                     }
                     continue;
@@ -2012,8 +2157,8 @@ fn read_auto_type<R: std::io::BufRead>(
                     name.as_str(),
                     "Enabled" | "DataTransferObfuscation" | "DefaultSequence"
                 ) {
-                    let unknown = capture_unknown_empty(e)?;
-                    at.unknown_xml.push(unknown);
+                    let unknown = capture_unknown_empty(reader, e)?;
+                    reader.keep(&mut at.unknown_xml, unknown)?;
                 }
             }
             Ok(Event::End(_)) => {
@@ -2032,7 +2177,7 @@ fn read_auto_type<R: std::io::BufRead>(
 }
 
 fn read_auto_type_association<R: std::io::BufRead>(
-    reader: &mut Reader<R>,
+    reader: &mut BudgetedReader<R>,
     buf: &mut Vec<u8>,
 ) -> Result<Option<AutoTypeAssociation>, XmlError> {
     let mut window = String::new();
@@ -2042,7 +2187,7 @@ fn read_auto_type_association<R: std::io::BufRead>(
     let mut depth: i32 = 0;
     loop {
         match reader.read_event_into(buf) {
-            Err(e) => return Err(XmlError::Malformed(e.to_string())),
+            Err(e) => return Err(e),
             Ok(Event::Start(e)) => {
                 let name = tag_name(&e)?;
                 if depth == 0 {
@@ -2062,7 +2207,7 @@ fn read_auto_type_association<R: std::io::BufRead>(
                             // association carrying only foreign children
                             // still survives the round-trip.
                             let unknown = capture_unknown_subtree(reader, e)?;
-                            unknown_xml.push(unknown);
+                            reader.keep(&mut unknown_xml, unknown)?;
                         }
                     }
                     continue;
@@ -2074,8 +2219,8 @@ fn read_auto_type_association<R: std::io::BufRead>(
             Ok(Event::Empty(e)) if depth == 0 => {
                 let name = tag_name(&e)?;
                 if !matches!(name.as_str(), "Window" | "KeystrokeSequence") {
-                    let unknown = capture_unknown_empty(e)?;
-                    unknown_xml.push(unknown);
+                    let unknown = capture_unknown_empty(reader, e)?;
+                    reader.keep(&mut unknown_xml, unknown)?;
                 }
             }
             Ok(Event::End(_)) => {
@@ -2112,19 +2257,19 @@ fn read_auto_type_association<R: std::io::BufRead>(
 /// without both a UUID and a Data payload are silently dropped — an
 /// icon record with no identity or no bytes can't usefully round-trip.
 fn read_custom_icons<R: std::io::BufRead>(
-    reader: &mut Reader<R>,
+    reader: &mut BudgetedReader<R>,
     buf: &mut Vec<u8>,
 ) -> Result<Vec<CustomIcon>, XmlError> {
     let mut out = Vec::new();
     let mut depth: i32 = 0;
     loop {
         match reader.read_event_into(buf) {
-            Err(e) => return Err(XmlError::Malformed(e.to_string())),
+            Err(e) => return Err(e),
             Ok(Event::Start(e)) => {
                 let name = tag_name(&e)?;
                 if depth == 0 && name == "Icon" {
                     if let Some(icon) = read_one_custom_icon(reader, buf)? {
-                        out.push(icon);
+                        reader.keep(&mut out, icon)?;
                     }
                     continue;
                 }
@@ -2146,7 +2291,7 @@ fn read_custom_icons<R: std::io::BufRead>(
 }
 
 fn read_one_custom_icon<R: std::io::BufRead>(
-    reader: &mut Reader<R>,
+    reader: &mut BudgetedReader<R>,
     buf: &mut Vec<u8>,
 ) -> Result<Option<CustomIcon>, XmlError> {
     let mut uuid: Option<Uuid> = None;
@@ -2156,7 +2301,7 @@ fn read_one_custom_icon<R: std::io::BufRead>(
     let mut depth: i32 = 0;
     loop {
         match reader.read_event_into(buf) {
-            Err(e) => return Err(XmlError::Malformed(e.to_string())),
+            Err(e) => return Err(e),
             Ok(Event::Start(e)) => {
                 let tag = tag_name(&e)?;
                 if depth == 0 {
@@ -2221,7 +2366,7 @@ fn read_one_custom_icon<R: std::io::BufRead>(
 /// (by index in `items`) for the owner to pass to [`make_keys_unique`]
 /// once all its blocks are read.
 fn read_custom_data<R: std::io::BufRead>(
-    reader: &mut Reader<R>,
+    reader: &mut BudgetedReader<R>,
     buf: &mut Vec<u8>,
     items: &mut Vec<CustomDataItem>,
     replaced: &mut Vec<(usize, String)>,
@@ -2229,15 +2374,15 @@ fn read_custom_data<R: std::io::BufRead>(
     let mut depth: i32 = 0;
     loop {
         match reader.read_event_into(buf) {
-            Err(e) => return Err(XmlError::Malformed(e.to_string())),
+            Err(e) => return Err(e),
             Ok(Event::Start(e)) => {
                 let name = tag_name(&e)?;
                 if depth == 0 && name == "Item" {
                     if let Some((item, written)) = read_custom_data_item(reader, buf)? {
                         if let Some(written) = written {
-                            replaced.push((items.len(), written));
+                            reader.keep(replaced, (items.len(), written))?;
                         }
-                        items.push(item);
+                        reader.keep(items, item)?;
                     }
                     continue;
                 }
@@ -2261,7 +2406,7 @@ fn read_custom_data<R: std::io::BufRead>(
 /// Read one custom data `<Item>`, with the key as the file wrote it when
 /// [`read_key`] replaced characters in it.
 fn read_custom_data_item<R: std::io::BufRead>(
-    reader: &mut Reader<R>,
+    reader: &mut BudgetedReader<R>,
     buf: &mut Vec<u8>,
 ) -> Result<Option<(CustomDataItem, Option<String>)>, XmlError> {
     let mut key: Option<ReadKey> = None;
@@ -2270,7 +2415,7 @@ fn read_custom_data_item<R: std::io::BufRead>(
     let mut depth: i32 = 0;
     loop {
         match reader.read_event_into(buf) {
-            Err(e) => return Err(XmlError::Malformed(e.to_string())),
+            Err(e) => return Err(e),
             Ok(Event::Start(e)) => {
                 let name = tag_name(&e)?;
                 if depth == 0 {
@@ -2329,14 +2474,14 @@ fn read_custom_data_item<R: std::io::BufRead>(
 /// Unknown children are silently ignored; known flags that are absent
 /// keep their default values (see [`MemoryProtection::default`]).
 fn read_memory_protection<R: std::io::BufRead>(
-    reader: &mut Reader<R>,
+    reader: &mut BudgetedReader<R>,
     buf: &mut Vec<u8>,
 ) -> Result<MemoryProtection, XmlError> {
     let mut mp = MemoryProtection::default();
     let mut depth: i32 = 0;
     loop {
         match reader.read_event_into(buf) {
-            Err(e) => return Err(XmlError::Malformed(e.to_string())),
+            Err(e) => return Err(e),
             Ok(Event::Start(e)) => {
                 let name = tag_name(&e)?;
                 if depth == 0 {
@@ -2393,7 +2538,7 @@ fn read_memory_protection<R: std::io::BufRead>(
 /// tests); past that the decode fails with [`XmlError::InvalidValue`],
 /// before inflating any more.
 fn read_binaries_pool<R: std::io::BufRead>(
-    reader: &mut Reader<R>,
+    reader: &mut BudgetedReader<R>,
     buf: &mut Vec<u8>,
     binaries: &mut Vec<Binary>,
     max_total: usize,
@@ -2405,7 +2550,7 @@ fn read_binaries_pool<R: std::io::BufRead>(
     let mut depth: i32 = 0;
     loop {
         match reader.read_event_into(buf) {
-            Err(e) => return Err(XmlError::Malformed(e.to_string())),
+            Err(e) => return Err(e),
             Ok(Event::Start(e)) => {
                 let name = tag_name(&e)?;
                 if depth == 0 && name == "Binary" {
@@ -2664,7 +2809,7 @@ where
 /// Unknown children are skipped silently — KeePass writers occasionally
 /// emit extensions we don't recognise.
 fn read_times<R: std::io::BufRead>(
-    reader: &mut Reader<R>,
+    reader: &mut BudgetedReader<R>,
     buf: &mut Vec<u8>,
 ) -> Result<Timestamps, XmlError> {
     let mut times = Timestamps::default();
@@ -2672,7 +2817,7 @@ fn read_times<R: std::io::BufRead>(
 
     loop {
         match reader.read_event_into(buf) {
-            Err(e) => return Err(XmlError::Malformed(e.to_string())),
+            Err(e) => return Err(e),
             Ok(Event::Start(e)) => {
                 let name = tag_name(&e)?;
                 if depth == 0 {
@@ -3083,6 +3228,278 @@ mod tests {
         assert_eq!(decode_vault(xml.as_bytes()).unwrap(), vault);
         let reread = decode_vault(&crate::xml::encode_vault(&vault).unwrap()).unwrap();
         assert_eq!(reread, vault);
+    }
+
+    fn decode_with_budget(xml: &str, max_structure: usize) -> Result<Vault, XmlError> {
+        let mut cipher = InnerStreamCipher::None;
+        decode_vault_within(xml.as_bytes(), &mut cipher, |_| Ok(()), max_structure)
+    }
+
+    /// Every kind of item a document can repeat is charged at least its
+    /// size, so none can grow the vault past the budget.
+    #[test]
+    #[allow(clippy::too_many_lines)] // a flat table, one case per kind of item
+    fn every_repeatable_item_is_charged_to_the_budget() {
+        const COPIES: usize = 500;
+        // Room for the elements around the repeated ones.
+        const AROUND: usize = 4096;
+        const ID: &str = "<UUID>AAAAAAAAAAAAAAAAAAAAAQ==</UUID>";
+        let in_file = |body: String| format!("<KeePassFile>{body}</KeePassFile>");
+        let in_group = |body: String| in_file(format!("<Root><Group>{ID}{body}</Group></Root>"));
+        let in_entry = |body: String| in_group(format!("<Entry>{ID}{body}</Entry>"));
+        let in_meta = |body: String| {
+            in_file(format!(
+                "<Meta>{body}</Meta><Root><Group>{ID}</Group></Root>"
+            ))
+        };
+        let many = |item: &str| item.repeat(COPIES);
+        let unknown = size_of::<UnknownElement>();
+        let data = "<Item><Key>k</Key><Value/></Item>";
+        // A key the file wrote with a forbidden character is kept both ways.
+        let replaced_key = size_of::<(usize, String)>() + char::REPLACEMENT_CHARACTER.len_utf8();
+        let replaced_data = "<Item><Key>&#1;</Key><Value/></Item>";
+        let replaced_data_item = size_of::<CustomDataItem>() + replaced_key;
+        let amp_growth = "&amp;".len() - 1;
+        let quote_growth = "&quot;".len() - 1;
+        let association = "<Association><Window></Window></Association>";
+
+        let cases: Vec<(&str, usize, String)> = vec![
+            (
+                "group",
+                size_of::<Group>(),
+                in_group(many("<Group></Group>")),
+            ),
+            (
+                "entry",
+                size_of::<Entry>(),
+                in_group(many("<Entry></Entry>")),
+            ),
+            (
+                "history snapshot",
+                size_of::<Entry>(),
+                in_entry(format!("<History>{}</History>", many("<Entry></Entry>"))),
+            ),
+            (
+                "custom field",
+                size_of::<CustomField>(),
+                in_entry(many("<String></String>")),
+            ),
+            (
+                "replaced key",
+                size_of::<CustomField>() + replaced_key,
+                in_entry(many("<String><Key>&#1;</Key></String>")),
+            ),
+            (
+                "tag",
+                size_of::<String>(),
+                in_entry(format!("<Tags>{}</Tags>", many("a;"))),
+            ),
+            (
+                "attachment",
+                size_of::<Attachment>(),
+                in_entry(many("<Binary><Key>k</Key><Value Ref='0'/></Binary>")),
+            ),
+            (
+                "entry custom data",
+                size_of::<CustomDataItem>(),
+                in_entry(format!("<CustomData>{}</CustomData>", many(data))),
+            ),
+            (
+                "group custom data",
+                size_of::<CustomDataItem>(),
+                in_group(format!("<CustomData>{}</CustomData>", many(data))),
+            ),
+            (
+                "database custom data",
+                size_of::<CustomDataItem>(),
+                in_meta(format!("<CustomData>{}</CustomData>", many(data))),
+            ),
+            (
+                "replaced entry custom data key",
+                replaced_data_item,
+                in_entry(format!("<CustomData>{}</CustomData>", many(replaced_data))),
+            ),
+            (
+                "replaced group custom data key",
+                replaced_data_item,
+                in_group(format!("<CustomData>{}</CustomData>", many(replaced_data))),
+            ),
+            (
+                "replaced database custom data key",
+                replaced_data_item,
+                in_meta(format!("<CustomData>{}</CustomData>", many(replaced_data))),
+            ),
+            (
+                "association",
+                size_of::<AutoTypeAssociation>(),
+                in_entry(format!("<AutoType>{}</AutoType>", many(association))),
+            ),
+            (
+                "custom icon",
+                size_of::<CustomIcon>(),
+                in_meta(format!(
+                    "<CustomIcons>{}</CustomIcons>",
+                    many(&format!("<Icon>{ID}<Data></Data></Icon>"))
+                )),
+            ),
+            (
+                "deleted object",
+                size_of::<DeletedObject>(),
+                in_file(format!(
+                    "<Root><Group>{ID}</Group><DeletedObjects>{}</DeletedObjects></Root>",
+                    many(&format!("<DeletedObject>{ID}</DeletedObject>"))
+                )),
+            ),
+            ("unknown in an entry", unknown, in_entry(many("<a/>"))),
+            (
+                "unknown pair in an entry",
+                unknown,
+                in_entry(many("<a></a>")),
+            ),
+            ("unknown in a group", unknown, in_group(many("<a/>"))),
+            (
+                "unknown pair in a group",
+                unknown,
+                in_group(many("<a></a>")),
+            ),
+            ("unknown in the metadata", unknown, in_meta(many("<a/>"))),
+            (
+                "unknown pair in the metadata",
+                unknown,
+                in_meta(many("<a></a>")),
+            ),
+            (
+                "unknown in an auto-type block",
+                2 * unknown,
+                in_entry(format!("<AutoType>{}</AutoType>", many("<a/><b></b>"))),
+            ),
+            (
+                "unknown in an association",
+                2 * unknown,
+                in_entry(format!(
+                    "<AutoType><Association>{}</Association></AutoType>",
+                    many("<a/><b></b>")
+                )),
+            ),
+            (
+                "unknown in a deleted object",
+                2 * unknown,
+                in_file(format!(
+                    "<Root><Group>{ID}</Group><DeletedObjects><DeletedObject>{ID}{}\
+                     </DeletedObject></DeletedObjects></Root>",
+                    many("<a/><b></b>")
+                )),
+            ),
+            (
+                "text a longer key replaces",
+                char::REPLACEMENT_CHARACTER.len_utf8(),
+                in_entry(format!("<String><Key>{}</Key></String>", many("\u{1}"))),
+            ),
+            (
+                "ampersand to escape in an unknown empty element",
+                amp_growth,
+                in_entry(format!("<a b='{}'/>", many("&"))),
+            ),
+            (
+                "ampersand to escape in an unknown element's text",
+                amp_growth,
+                in_entry(format!("<a>{}</a>", many("& ;"))),
+            ),
+            (
+                "quote to escape in an unknown element",
+                quote_growth,
+                in_entry(format!("<a b='{}&#1;'></a>", many("\""))),
+            ),
+            (
+                "quote to escape inside an unknown element",
+                2 * quote_growth,
+                in_entry(format!(
+                    "<a><b c='{0}&#1;'></b><b c='{0}&#1;'/></a>",
+                    many("\"")
+                )),
+            ),
+            (
+                "element open outside the known blocks",
+                size_of::<String>() + size_of::<usize>(),
+                in_file(format!(
+                    "<Root><Group>{ID}</Group></Root>{}{}",
+                    many("<a>"),
+                    many("</a>")
+                )),
+            ),
+            (
+                "element open in an unknown one",
+                size_of::<usize>(),
+                in_entry(format!("{}{}", many("<a>"), many("</a>"))),
+            ),
+        ];
+        for (name, size, xml) in cases {
+            let needed = COPIES * size;
+            let err = decode_with_budget(&xml, needed - 1).expect_err(name);
+            assert!(
+                matches!(
+                    err,
+                    XmlError::InvalidValue {
+                        element: "KeePassFile",
+                        ..
+                    }
+                ),
+                "{name}: expected the budget to refuse it, got {err:?}"
+            );
+            decode_with_budget(&xml, needed + AROUND)
+                .unwrap_or_else(|e| panic!("{name}: refused within the budget: {e:?}"));
+        }
+    }
+
+    /// A real vault is mostly entry versions, and even the barest one a
+    /// `KeePass` writer produces takes less budget than its XML is long, so
+    /// a vault of them reaches the limit on the XML first.
+    #[test]
+    fn written_entry_versions_need_less_budget_than_their_xml_is_long() {
+        const _: () = assert!(super::super::MAX_STRUCTURE_BYTES >= super::super::MAX_XML_BYTES);
+        const VERSIONS: usize = 100;
+        let mut vault = decode_vault(sample_xml()).unwrap();
+        let bare = || {
+            let mut entry = Entry::empty(EntryId(Uuid::from_u128(7)));
+            let written = DateTime::from_timestamp(1_700_000_000, 0);
+            entry.times.creation_time = written;
+            entry.times.last_modification_time = written;
+            entry.times.last_access_time = written;
+            entry.times.location_changed = written;
+            entry.times.expiry_time = written;
+            entry
+        };
+        let mut entry = bare();
+        entry.history = (0..VERSIONS).map(|_| bare()).collect();
+        vault.root.entries = vec![entry];
+        let xml = String::from_utf8(crate::xml::encode_vault(&vault).unwrap()).unwrap();
+        let read = decode_with_budget(&xml, xml.len()).expect("within its own length");
+        assert_eq!(read.root.entries[0].history.len(), VERSIONS);
+    }
+
+    /// A tag that would need rebuilding, but whose name isn't UTF-8, is kept
+    /// as written: replacing the name's bytes would make it longer, and
+    /// leave it unlike its end tag's.
+    #[test]
+    fn an_unknown_tag_with_an_unreadable_name_is_kept_as_written() {
+        let unknown: &[u8] = b"<a><\xFF b=\"&\"></\xFF></a>";
+        let (before, after) = (
+            "<KeePassFile><Root><Group><UUID>AAAAAAAAAAAAAAAAAAAAAQ==</UUID>",
+            "</Group></Root></KeePassFile>",
+        );
+        let xml = [before.as_bytes(), unknown, after.as_bytes()].concat();
+        let vault = decode_vault(&xml).expect("the file opens");
+        assert_eq!(vault.root.unknown_xml[0].raw_xml, unknown);
+    }
+
+    #[test]
+    fn an_end_tag_that_closes_nothing_is_malformed() {
+        for xml in ["</a>", "<KeePassFile></KeePassFile></KeePassFile>"] {
+            assert!(matches!(
+                decode_vault(xml.as_bytes()),
+                Err(XmlError::Malformed(_))
+            ));
+        }
     }
 
     #[test]
@@ -5086,7 +5503,7 @@ mod tests {
         pool: &mut Vec<Binary>,
         max_total: usize,
     ) -> Result<(), XmlError> {
-        let mut reader = Reader::from_reader(binaries_xml.as_bytes());
+        let mut reader = BudgetedReader::new(binaries_xml.as_bytes(), usize::MAX);
         let mut buf = Vec::new();
         assert!(matches!(
             reader.read_event_into(&mut buf),
@@ -6570,7 +6987,7 @@ mod tests {
             <Expires>False</Expires>\
             <UsageCount>0</UsageCount>\
         </Times>";
-        let mut reader = Reader::from_str(xml);
+        let mut reader = BudgetedReader::new(xml.as_bytes(), usize::MAX);
         let mut buf = Vec::new();
         // Consume the opening <Times> tag so read_times sees children directly.
         match reader.read_event_into(&mut buf).expect("start") {

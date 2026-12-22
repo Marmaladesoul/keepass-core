@@ -5,7 +5,7 @@
 use chrono::{DateTime, Utc};
 use uuid::Uuid;
 
-use super::types::parse_tags;
+use super::types::tags_in;
 use super::{CustomDataItem, Entry, Group, GroupId, Meta, UnknownElement, retain_kdbx_text};
 
 /// The root vault type (format-agnostic).
@@ -356,7 +356,7 @@ fn retain_entry_text(entry: &mut Entry) {
     if !entry.tags.is_empty() {
         let mut joined = entry.tags.join(";");
         retain_kdbx_text(&mut joined);
-        entry.tags = parse_tags(&joined);
+        entry.tags = tags_in(&joined).map(ToOwned::to_owned).collect();
     }
     for attachment in &mut entry.attachments {
         retain_kdbx_text(&mut attachment.name);
