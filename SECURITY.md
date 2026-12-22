@@ -36,7 +36,7 @@ In scope:
 
 Out of scope:
 
-- Denial-of-service via well-formed but computationally expensive inputs (Argon2 parameters are caller-controlled by design)
+- Denial-of-service via costly key-derivation parameters when the caller sets no limits: they come from the file, so a caller opening files it didn't write should bound them with `Kdbx::with_kdf_limits`
 - Side-channel attacks on upstream crypto crates (report those to the respective crate maintainers)
 - Issues in example code or documentation that do not affect shipped library behaviour
 

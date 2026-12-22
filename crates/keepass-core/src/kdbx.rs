@@ -36,9 +36,9 @@ use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq;
 
 use crate::crypto::{
-    CryptoError, InnerStreamCipher, aes_256_cbc_decrypt, aes_256_cbc_encrypt, chacha20_decrypt,
-    chacha20_encrypt, compress, decompress, derive_cipher_key, derive_hmac_base_key,
-    derive_transformed_key,
+    CryptoError, InnerStreamCipher, KdfLimits, aes_256_cbc_decrypt, aes_256_cbc_encrypt,
+    chacha20_decrypt, chacha20_encrypt, compress, decompress, derive_cipher_key,
+    derive_hmac_base_key, derive_transformed_key,
 };
 use crate::error::Error;
 use crate::format::{
@@ -100,6 +100,9 @@ pub struct HeaderRead {
     /// KDBX4 it is the start of the 32-byte header SHA-256, followed by the
     /// 32-byte header HMAC, followed by the HMAC-block stream.
     header_end: usize,
+    /// The most the unlock may spend on the KDF, when the caller set one
+    /// with [`Kdbx::<HeaderRead>::with_kdf_limits`].
+    kdf_limits: Option<KdfLimits>,
 }
 
 /// State marker: the vault has been fully decrypted, parsed, and is ready
@@ -324,7 +327,11 @@ impl Kdbx<Sealed> {
             bytes: self.bytes,
             signature: self.signature,
             version: self.version,
-            state: HeaderRead { header, header_end },
+            state: HeaderRead {
+                header,
+                header_end,
+                kdf_limits: None,
+            },
         })
     }
 }
@@ -334,6 +341,22 @@ impl Kdbx<Sealed> {
 // ---------------------------------------------------------------------------
 
 impl Kdbx<HeaderRead> {
+    /// Hold this file's KDF parameters to `limits` when it is unlocked, by
+    /// any of the `unlock` methods. Without this call an unlock is
+    /// unlimited.
+    ///
+    /// The parameters come from the file, and the KDF runs before a wrong
+    /// key or a tampered header can be noticed, so without limits a crafted
+    /// file decides how much memory and time an unlock attempt takes. A
+    /// caller opening files it didn't write should set them. A file over a
+    /// limit is refused with [`CryptoError::KdfLimitExceeded`] before
+    /// anything is allocated or derived.
+    #[must_use]
+    pub fn with_kdf_limits(mut self, limits: KdfLimits) -> Self {
+        self.state.kdf_limits = Some(limits);
+        self
+    }
+
     /// The parsed outer header.
     #[must_use]
     pub fn header(&self) -> &OuterHeader {
@@ -364,10 +387,11 @@ impl Kdbx<HeaderRead> {
     /// 1. KDBX4 only: verify the unkeyed header SHA-256, before any
     ///    header field drives key derivation. This catches accidental
     ///    damage cheaply; a deliberately crafted header can carry a
-    ///    recomputed hash, so the KDF parameter ceilings are what bound
-    ///    its cost, and the keyed HMAC in step 3 is what rejects it.
-    /// 2. Derive the transformed key via the KDF (AES-KDF on KDBX3,
-    ///    Argon2d/Argon2id on KDBX4).
+    ///    recomputed hash, so only the limits checked in step 2 bound its
+    ///    cost, and the keyed HMAC in step 3 is what rejects it.
+    /// 2. Check the KDF parameters against [`Self::with_kdf_limits`], if
+    ///    set, then derive the transformed key via the KDF (AES-KDF on
+    ///    KDBX3, Argon2d/Argon2id on KDBX4).
     /// 3. Derive the cipher key (and, on KDBX4, the HMAC base key).
     ///    KDBX4 only: verify the header HMAC-SHA-256 tag against the
     ///    caller's key.
@@ -397,10 +421,12 @@ impl Kdbx<HeaderRead> {
     /// malformed inner header, unsupported cipher), and with
     /// [`FormatError::HeaderHashMismatch`] when a KDBX4 outer header does
     /// not match its stored SHA-256. Returns [`Error::Xml`] on malformed
-    /// inner XML. On KDBX3, a `<Meta><HeaderHash>` that does not match
-    /// the outer header is reported as [`CryptoError::Decrypt`], like a
-    /// wrong key: its verdict exists only once the key has decrypted the
-    /// payload, so a distinct variant would confirm the key was right.
+    /// inner XML. Returns [`CryptoError::KdfLimitExceeded`] when the file
+    /// asks for more than [`Self::with_kdf_limits`] allows. On KDBX3, a
+    /// `<Meta><HeaderHash>` that does not match the outer header is
+    /// reported as [`CryptoError::Decrypt`], like a wrong key: its verdict
+    /// exists only once the key has decrypted the payload, so a distinct
+    /// variant would confirm the key was right.
     ///
     /// The crypto vs format split follows the error-collapse discipline
     /// from §4.8.7 of the design doc: we deliberately do **not**
@@ -445,9 +471,9 @@ impl Kdbx<HeaderRead> {
     /// whatever the header says. The KDF-parameter caps applied here
     /// (AES-KDF rounds, Argon2 memory / iterations / parallelism) only
     /// reject values the KDF implementations can't represent: a header
-    /// can still ask for minutes of work or more memory than the device
-    /// has, so a caller opening files it didn't write should judge the
-    /// cost from [`Kdbx::<HeaderRead>::header`] first. The format itself cannot
+    /// can still ask for hours of work or more memory than the device
+    /// has, on KDBX3 and KDBX4 alike, so a caller opening files it didn't
+    /// write should set [`Self::with_kdf_limits`] first. The format itself cannot
     /// be made confidentiality-secure against an adversary with
     /// file-substitute power. Prefer **KDBX4** for any threat model that
     /// includes adversarially-crafted files; KDBX4's `HeaderHmac` is
@@ -1879,8 +1905,11 @@ impl Kdbx<Unlocked> {
     ///
     /// # Errors
     ///
-    /// - [`Error::Crypto`] if the KDF rejects the new key (e.g. the
-    ///   Argon2 implementation returns an internal error).
+    /// An error leaves the handle as it was: it still saves under the old
+    /// key.
+    ///
+    /// - [`Error::Crypto`] if the KDF fails (e.g. there isn't the memory
+    ///   Argon2 asks for).
     /// - [`Error::Format`] if the existing KDF-parameters blob is
     ///   malformed beyond what `parse` already accepts (effectively
     ///   unreachable from a successfully unlocked file).
@@ -1909,24 +1938,30 @@ impl Kdbx<Unlocked> {
     /// - [`Error::Format`] if `kdf` can't be expressed in this file's
     ///   format: a KDBX3 outer header carries AES-KDF rounds only, so any
     ///   other KDF needs a KDBX4 file.
-    /// - Otherwise as [`Self::rekey`]; a `kdf` the KDF rejects (e.g. an
-    ///   Argon2 salt shorter than 8 bytes) is [`Error::Crypto`]. On any
-    ///   error the handle's outer header may already carry the new seeds
-    ///   and parameters, so discard it rather than saving it.
+    /// - Also [`Error::Format`] if no file could carry `kdf` (e.g. an Argon2
+    ///   salt shorter than 8 bytes).
+    /// - Otherwise as [`Self::rekey`]; a `kdf` the KDF rejects (e.g. less
+    ///   than 8 KiB of Argon2 memory for each lane) is [`Error::Crypto`].
     pub fn rekey_with_kdf(&mut self, new_key: &CompositeKey, kdf: &KdfParams) -> Result<(), Error> {
         self.rekey_inner(new_key, Some(kdf))
     }
 
     /// Shared body of [`Self::rekey`] and [`Self::rekey_with_kdf`]:
     /// install `kdf` (when given), rotate every seed, re-derive.
+    ///
+    /// Works on a copy of the header, installed together with the key
+    /// derived from it: a header whose seeds don't match the stored key
+    /// would save a file that nothing opens.
     fn rekey_inner(
         &mut self,
         new_key: &CompositeKey,
         kdf: Option<&KdfParams>,
     ) -> Result<(), Error> {
+        let mut header = self.state.outer_header.clone();
+
         // --- Replacement KDF parameters ------------------------------
         if let Some(kdf) = kdf {
-            match (&mut self.state.outer_header.version_fields, kdf) {
+            match (&mut header.version_fields, kdf) {
                 (
                     VersionFields::V3 {
                         transform_rounds, ..
@@ -1952,15 +1987,15 @@ impl Kdbx<Unlocked> {
         let mut new_master_seed = [0u8; 32];
         getrandom::fill(&mut new_master_seed).map_err(|_| Error::Crypto(CryptoError::Decrypt))?;
 
-        let iv_len = self.state.outer_header.encryption_iv.0.len();
+        let iv_len = header.encryption_iv.0.len();
         let mut new_iv = vec![0u8; iv_len];
         getrandom::fill(&mut new_iv).map_err(|_| Error::Crypto(CryptoError::Decrypt))?;
 
-        // --- Update outer header in-place ----------------------------
-        self.state.outer_header.master_seed = MasterSeed(new_master_seed);
-        self.state.outer_header.encryption_iv = EncryptionIv(new_iv);
+        // --- Put them in the header ----------------------------------
+        header.master_seed = MasterSeed(new_master_seed);
+        header.encryption_iv = EncryptionIv(new_iv);
 
-        match &mut self.state.outer_header.version_fields {
+        match &mut header.version_fields {
             VersionFields::V3 { transform_seed, .. } => {
                 // KDBX3 keeps the AES-KDF transform seed in the outer
                 // header. Refresh it; rounds are unchanged.
@@ -1994,13 +2029,12 @@ impl Kdbx<Unlocked> {
         }
 
         // --- Re-derive the transformed key against the rotated KDF ---
-        let kdf_params = self
-            .state
-            .outer_header
+        let kdf_params = header
             .decode_kdf_params()
             .map_err(|_| FormatError::MalformedHeader("malformed KDF parameters"))?;
         let new_transformed =
             derive_transformed_key(new_key, &kdf_params).map_err(|_| CryptoError::Kdf)?;
+        self.state.outer_header = header;
         self.state.transformed_key = new_transformed;
 
         // --- Bookkeeping ---------------------------------------------
@@ -2081,8 +2115,9 @@ fn do_unlock(
     // header's fields — in particular before the KDF, so accidental
     // damage (including to the KDF parameters) fails cheaply. It is no
     // defence against deliberate tampering: anyone can recompute an
-    // unkeyed hash. The parse-time KDF parameter ceilings are what bound
-    // the cost of a crafted header; the keyed HMAC below rejects it.
+    // unkeyed hash. The keyed HMAC below rejects a crafted header, but
+    // only after the KDF has run with the header's own parameters, whose
+    // cost only the caller's KDF limits bound.
     // Its verdict is the same for every credential, so a mismatch is
     // reported as header damage rather than collapsed with a wrong key
     // (see `From<HeaderAuthError> for Error`).
@@ -2127,6 +2162,9 @@ fn do_unlock(
     let kdf_params = header
         .decode_kdf_params()
         .map_err(|_| FormatError::MalformedHeader("malformed KDF parameters"))?;
+    if let Some(limits) = header_state.kdf_limits {
+        limits.check(&kdf_params).map_err(CryptoError::from)?;
+    }
     let transformed =
         derive_transformed_key(composite, &kdf_params).map_err(|_| CryptoError::Kdf)?;
     let cipher_key = derive_cipher_key(&header.master_seed, &transformed);

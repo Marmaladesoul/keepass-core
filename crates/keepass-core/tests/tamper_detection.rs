@@ -240,8 +240,8 @@ fn kdbx4_stored_header_hash_flip_is_header_hash_mismatch() {
 /// The unkeyed header hash is verified *before* the KDF runs, so an
 /// accidentally damaged header fails without paying for a key
 /// derivation driven by its damaged parameters. (A deliberately crafted
-/// header can recompute the hash; the parse-time KDF ceilings bound
-/// that case, not this check.)
+/// header can recompute the hash; the caller's `KdfLimits` bound that
+/// case, not this check.)
 ///
 /// The tamper rewrites the Argon2 memory value to 8 KiB: it passes the
 /// parse-time parameter ceilings, but Argon2 itself rejects it for this
