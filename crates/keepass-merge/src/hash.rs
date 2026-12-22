@@ -164,16 +164,9 @@ pub(crate) fn sha256(bytes: &[u8]) -> [u8; 32] {
     h.finalize().into()
 }
 
-/// Constant-time compare of two SHA-256 digests. Inputs aren't secret
-/// in this crate, but the workspace-wide rule (AGENTS.md) is to use
-/// constant-time on every hash compare regardless.
-pub(crate) fn ct_eq(a: &[u8; 32], b: &[u8; 32]) -> bool {
-    a.ct_eq(b).into()
-}
-
-/// Constant-time lexicographic `a < b` of two SHA-256 digests — the
-/// ordering twin of [`ct_eq`], for a deterministic tie-break on content
-/// hashes. Visits every byte whatever the inputs.
+/// Constant-time lexicographic `a < b` of two SHA-256 digests, for
+/// a deterministic tie-break on content hashes. Visits every byte whatever
+/// the inputs. (They aren't secret in this crate; see AGENTS.md.)
 pub(crate) fn ct_lt(a: &[u8; 32], b: &[u8; 32]) -> bool {
     let mut lt = Choice::from(0);
     let mut decided = Choice::from(0);
@@ -188,7 +181,7 @@ pub(crate) fn ct_lt(a: &[u8; 32], b: &[u8; 32]) -> bool {
 mod tests {
     use std::fmt::Write as _;
 
-    use super::{ct_eq, ct_lt, entry_content_hash};
+    use super::{ct_lt, entry_content_hash};
     use keepass_core::model::{Attachment, Binary, CustomField, Entry, EntryId};
     use uuid::Uuid;
 
@@ -285,10 +278,7 @@ mod tests {
             CustomField::new("alpha", "1", false),
         ];
         let bins = no_binaries();
-        assert!(ct_eq(
-            &entry_content_hash(&a, &bins),
-            &entry_content_hash(&b, &bins),
-        ));
+        assert_eq!(entry_content_hash(&a, &bins), entry_content_hash(&b, &bins));
     }
 
     #[test]
@@ -298,7 +288,7 @@ mod tests {
         let mut b = a.clone();
         b.custom_fields[0].protected = true;
         let bins = no_binaries();
-        assert_ne!(entry_content_hash(&a, &bins), entry_content_hash(&b, &bins),);
+        assert_ne!(entry_content_hash(&a, &bins), entry_content_hash(&b, &bins));
     }
 
     #[test]
@@ -307,7 +297,7 @@ mod tests {
         let mut b = entry();
         b.title = "different".into();
         let bins = no_binaries();
-        assert_ne!(entry_content_hash(&a, &bins), entry_content_hash(&b, &bins),);
+        assert_ne!(entry_content_hash(&a, &bins), entry_content_hash(&b, &bins));
     }
 
     // ----- Slice B5: tags, attachments, icon now hashed -----
@@ -318,7 +308,7 @@ mod tests {
         let mut b = entry();
         b.tags = vec!["work".into(), "important".into()];
         let bins = no_binaries();
-        assert_ne!(entry_content_hash(&a, &bins), entry_content_hash(&b, &bins),);
+        assert_ne!(entry_content_hash(&a, &bins), entry_content_hash(&b, &bins));
     }
 
     #[test]
@@ -328,10 +318,7 @@ mod tests {
         let mut b = entry();
         b.tags = vec!["gamma".into(), "alpha".into(), "beta".into()];
         let bins = no_binaries();
-        assert!(ct_eq(
-            &entry_content_hash(&a, &bins),
-            &entry_content_hash(&b, &bins),
-        ));
+        assert_eq!(entry_content_hash(&a, &bins), entry_content_hash(&b, &bins));
     }
 
     #[test]
@@ -357,7 +344,7 @@ mod tests {
         let mut b = entry();
         b.attachments = vec![Attachment::new("b.txt", 0)];
         let bins = vec![Binary::new(b"same".to_vec(), false)];
-        assert_ne!(entry_content_hash(&a, &bins), entry_content_hash(&b, &bins),);
+        assert_ne!(entry_content_hash(&a, &bins), entry_content_hash(&b, &bins));
     }
 
     #[test]
@@ -370,10 +357,7 @@ mod tests {
             Binary::new(b"contents-a".to_vec(), false),
             Binary::new(b"contents-b".to_vec(), false),
         ];
-        assert!(ct_eq(
-            &entry_content_hash(&a, &bins),
-            &entry_content_hash(&b, &bins),
-        ));
+        assert_eq!(entry_content_hash(&a, &bins), entry_content_hash(&b, &bins));
     }
 
     #[test]
@@ -400,7 +384,7 @@ mod tests {
         a.attachments = vec![Attachment::new("ghost", 99)];
         let b = entry();
         let bins = no_binaries();
-        assert_eq!(entry_content_hash(&a, &bins), entry_content_hash(&b, &bins),);
+        assert_eq!(entry_content_hash(&a, &bins), entry_content_hash(&b, &bins));
     }
 
     #[test]
@@ -413,7 +397,7 @@ mod tests {
         let mut b = entry();
         b.icon_id = 42;
         let bins = no_binaries();
-        assert_eq!(entry_content_hash(&a, &bins), entry_content_hash(&b, &bins),);
+        assert_eq!(entry_content_hash(&a, &bins), entry_content_hash(&b, &bins));
     }
 
     #[test]
@@ -426,7 +410,7 @@ mod tests {
         let mut b = entry();
         b.custom_icon_uuid = Some(Uuid::from_u128(0xabcd_ef01));
         let bins = no_binaries();
-        assert_eq!(entry_content_hash(&a, &bins), entry_content_hash(&b, &bins),);
+        assert_eq!(entry_content_hash(&a, &bins), entry_content_hash(&b, &bins));
     }
 
     #[test]
@@ -436,7 +420,7 @@ mod tests {
         let mut b = entry();
         b.auto_type.enabled = !a.auto_type.enabled;
         let bins = no_binaries();
-        assert_eq!(entry_content_hash(&a, &bins), entry_content_hash(&b, &bins),);
+        assert_eq!(entry_content_hash(&a, &bins), entry_content_hash(&b, &bins));
     }
 
     #[test]
