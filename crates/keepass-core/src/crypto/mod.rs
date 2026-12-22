@@ -20,7 +20,7 @@ pub use cipher::{
 };
 pub use compression::{CompressionError, compress, decompress, decompress_with_limit};
 pub use inner_stream::{InnerStreamCipher, InnerStreamError};
-pub use kdf::{KdfError, derive_transformed_key};
+pub use kdf::{KdfCost, KdfError, KdfLimitExceeded, KdfLimits, derive_transformed_key};
 pub use master_keys::{derive_cipher_key, derive_hmac_base_key, per_block_hmac_key};
 
 /// Error type for cryptographic operations.
@@ -30,6 +30,13 @@ pub enum CryptoError {
     /// Key derivation failed.
     #[error("key derivation failed")]
     Kdf,
+
+    /// The file's KDF parameters ask for more than the caller allowed (see
+    /// [`KdfLimits`]), so no key was derived. The verdict comes from the
+    /// unencrypted header alone and is the same for every credential, so
+    /// telling it apart from a wrong key reveals nothing about the key.
+    #[error("key derivation refused: {0}")]
+    KdfLimitExceeded(#[from] KdfLimitExceeded),
 
     /// Decryption failed — either the key is wrong or the ciphertext is
     /// corrupt. The two cases are deliberately not distinguished, as doing so
