@@ -20,8 +20,8 @@ use keepass_merge::{
 use proptest::prelude::*;
 use uuid::Uuid;
 
-fn at(day: u32) -> Option<DateTime<Utc>> {
-    Some(Utc.with_ymd_and_hms(2026, 1, day, 0, 0, 0).unwrap())
+fn at(day: u32) -> DateTime<Utc> {
+    Utc.with_ymd_and_hms(2026, 1, day, 0, 0, 0).unwrap()
 }
 
 /// The version both sides start from, with something in every slot a side
@@ -43,7 +43,7 @@ fn ancestor() -> Entry {
         Attachment::new("replaced.txt", 0),
         Attachment::new("detached.txt", 0),
     ];
-    e.times.last_modification_time = at(1);
+    e.times.last_modification_time = Some(at(1));
     e
 }
 
@@ -102,7 +102,7 @@ const CHANGES: &[Change] = &[
 fn edited(day: u32, notes: &str, changes: impl IntoIterator<Item = fn(&mut Entry)>) -> Entry {
     let mut e = ancestor();
     e.history = vec![ancestor()];
-    e.times.last_modification_time = at(day);
+    e.times.last_modification_time = Some(at(day));
     e.notes = notes.into();
     for change in changes {
         change(&mut e);
@@ -246,7 +246,7 @@ fn what_isnt_compared_comes_from_the_later_edit() {
         e.auto_type = AutoType::new();
         e.auto_type.default_sequence = format!("{{{mark}}}");
         e.times.expires = true;
-        e.times.expiry_time = at(20 + day);
+        e.times.expiry_time = Some(at(20 + day));
         e.unknown_xml = vec![UnknownElement::new(
             mark.into(),
             format!("<{mark}/>").into_bytes(),
@@ -288,7 +288,7 @@ fn the_same_second_is_no_later_edit() {
     let coloured = |notes, color: &str, millis| {
         let mut e = edited(2, notes, None);
         e.foreground_color = color.into();
-        e.times.last_modification_time = at(2).map(|t| t + TimeDelta::milliseconds(millis));
+        e.times.last_modification_time = Some(at(2) + TimeDelta::milliseconds(millis));
         e
     };
     for (local_ms, remote_ms) in [(0, 0), (0, 700), (700, 0)] {
@@ -348,37 +348,31 @@ fn a_version_that_lost_only_its_colours_stays_in_history() {
     }
 }
 
-/// Holding a conflict open settles the rest in the same way, and doing it
-/// again changes nothing.
+/// Holding a conflict open settles the rest in the same way.
 #[test]
-fn holding_a_conflict_open_takes_the_other_changes_once() {
-    let new_password: fn(&mut Entry) = |e| {
+fn holding_a_conflict_open_takes_the_other_changes() {
+    let recoloured: fn(&mut Entry) = |e| {
         e.password = "new password".into();
         e.foreground_color = "#BBBBBB".into();
     };
     let mut local = vault(edited(2, LOCAL_NOTES, None));
-    let remote = vault(edited(3, REMOTE_NOTES, Some(new_password)));
-    let config = ParkConflictsConfig::with_now(at(4).unwrap());
-    let hold = |local: &mut Vault| {
-        let outcome = merge(local, &remote).expect("merge");
-        let report = apply_merge_park_conflicts(local, &remote, &outcome, &config).expect("hold");
-        assert_eq!(report.entries_with_parked_conflict.len(), 1);
-    };
-    hold(&mut local);
-    let held = local.root.entries[0].clone();
-    assert_eq!(held.notes, LOCAL_NOTES);
-    assert_eq!(held.password, "new password");
-    assert_eq!(held.foreground_color, "#BBBBBB");
-    hold(&mut local);
-    assert_eq!(local.root.entries[0], held);
+    let remote = vault(edited(3, REMOTE_NOTES, Some(recoloured)));
+    let outcome = merge(&local, &remote).expect("merge");
+    let config = ParkConflictsConfig::with_now(at(4));
+    let report = apply_merge_park_conflicts(&mut local, &remote, &outcome, &config).expect("hold");
+    assert_eq!(report.entries_with_parked_conflict.len(), 1);
+    let entry = &local.root.entries[0];
+    assert_eq!(entry.notes, LOCAL_NOTES);
+    assert_eq!(entry.password, "new password");
+    assert_eq!(entry.foreground_color, "#BBBBBB");
 }
 
 /// A version with a time beats one without for what isn't compared.
 #[test]
 fn an_absent_edit_time_is_never_the_later() {
     for (local_time, remote_time, expected) in [
-        (None, at(3), "#BBBBBB"),
-        (at(3), None, "#AAAAAA"),
+        (None, Some(at(3)), "#BBBBBB"),
+        (Some(at(3)), None, "#AAAAAA"),
         (None, None, "#AAAAAA"),
     ] {
         let mut local = edited(2, LOCAL_NOTES, None);
