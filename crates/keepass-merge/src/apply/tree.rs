@@ -481,6 +481,38 @@ pub(super) enum EntryWinner {
     Remote,
 }
 
+/// Give `merged`, a clone of the `cloned` side, each field and the icon that
+/// the classifier settled for the other side: a change only that side made.
+/// The clone alone would silently lose them. Every path that builds an entry
+/// from one side's clone goes through here, a resolved conflict included.
+///
+/// [`copy_field`] both takes a value and clears a custom field the winning
+/// side no longer has. `custom_icons` pool reconciliation is the
+/// caller's responsibility.
+pub(super) fn overlay_auto_resolutions(
+    merged: &mut Entry,
+    cloned: Side,
+    local: &Entry,
+    remote: &Entry,
+    fields: &[(String, Side)],
+    icon: Option<Side>,
+) {
+    let entry_of = |side: Side| match side {
+        Side::Local => local,
+        Side::Remote => remote,
+    };
+    for (key, side) in fields {
+        if *side != cloned {
+            copy_field(merged, entry_of(*side), key);
+        }
+    }
+    if let Some(side) = icon
+        && side != cloned
+    {
+        merged.custom_icon_uuid = entry_of(side).custom_icon_uuid;
+    }
+}
+
 /// Build a merged entry by cloning the winning side and stitching
 /// in the combined history plus a pre-merge snapshot of whichever
 /// side is being overwritten.
@@ -589,42 +621,18 @@ pub(super) fn build_merged_entry(
         }
         EntryWinner::Local => local.clone(),
     };
-    // Overlay per-field auto-resolutions whose side differs from the
-    // bucket winner. Without this the wholesale clone above would
-    // silently lose any field where the per-field classifier picked
-    // the other side — the "mixed-side field wins" data-loss class.
-    // `copy_field` handles both "take value" (source has the
-    // field) and "clear field" (source lacks it, for custom keys) the
-    // same way `build_resolved_entry` does for the conflict path.
     let winner_side = match winner {
         EntryWinner::Local => Side::Local,
         EntryWinner::Remote => Side::Remote,
     };
-    for (key, side) in field_resolutions {
-        if *side == winner_side {
-            continue;
-        }
-        let source = match side {
-            Side::Local => local,
-            Side::Remote => remote,
-        };
-        copy_field(&mut merged, source, key);
-    }
-    // Overlay the icon auto-resolution if the classifier picked a
-    // side different from the bucket winner. Mirrors the per-field
-    // overlay above; base icon ID is intentionally untouched (rides
-    // along with whichever side won the entry-level merge per spec
-    // rule 4). `custom_icons` pool reconciliation is the FFI / write-
-    // back layer's responsibility — out of scope for v0.1 merge.
-    if let Some(side) = icon_resolution
-        && side != winner_side
-    {
-        let source = match side {
-            Side::Local => local,
-            Side::Remote => remote,
-        };
-        merged.custom_icon_uuid = source.custom_icon_uuid;
-    }
+    overlay_auto_resolutions(
+        &mut merged,
+        winner_side,
+        local,
+        remote,
+        field_resolutions,
+        icon_resolution,
+    );
     // Apply per-attachment auto-resolutions on top of the entry-level
     // winner's clone, overriding the ride-along behaviour for the names
     // the classifier had a clear answer on.

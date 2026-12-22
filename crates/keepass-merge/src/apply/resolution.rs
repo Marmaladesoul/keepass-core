@@ -15,15 +15,17 @@ use std::collections::{HashMap, HashSet};
 use keepass_core::model::{Binary, DeletedObject, Entry, EntryId, Group};
 use uuid::Uuid;
 
+use crate::apply::tree::overlay_auto_resolutions;
 use crate::binary_pool::BinaryPoolRemap;
 use crate::conflict::{AttachmentDelta, AttachmentDeltaKind, EntryConflict, FieldDeltaKind};
 use crate::entry_merge::{AttachmentAutoResolution, Side};
-use crate::field_access::{copy_field, remove_field};
+use crate::field_access::{copy_field, copy_uncompared, remove_field};
 use crate::hash::{entry_content_hash, sha256};
 use crate::history_merge::{Lineage, merge_histories};
 use crate::or_set::{BothSlots, read_both_slots, settle_slot};
+use crate::outcome::PerEntryPlan;
 use crate::resolution::{AttachmentChoice, ConflictSide, DeleteEditChoice};
-use crate::time::{second_resolution, strictly_after};
+use crate::time::{later_wins, second_resolution, strictly_after};
 use crate::tombstone::{
     ATTACHMENT_TOMBSTONE_CUSTOM_DATA_KEY, AttachmentTombstone, HistoryTombstone,
     TAG_STATE_CUSTOM_DATA_KEY, TOMBSTONE_CUSTOM_DATA_KEY, TagState, tombstone_set,
@@ -249,8 +251,9 @@ pub(super) fn apply_delete_edit_resolutions(
 }
 
 /// Apply each `entry_conflicts` resolution by per-field merge:
-/// clone local as the base, then overwrite the fields the caller
-/// chose `Remote` for. History merge + pre-merge snapshot per slice 5a.
+/// clone local as the base, then overwrite the fields only the remote
+/// changed and those the caller chose `Remote` for. History merge +
+/// pre-merge snapshot per slice 5a.
 pub(super) fn apply_entry_conflict_resolutions(
     local_root: &mut Group,
     outcome: &MergeOutcome,
@@ -259,6 +262,9 @@ pub(super) fn apply_entry_conflict_resolutions(
 ) {
     let empty_field_choices: HashMap<String, ConflictSide> = HashMap::new();
     let empty_attachment_choices: HashMap<String, AttachmentChoice> = HashMap::new();
+    // Only for an outcome a caller built by hand: `merge` stores a plan for
+    // every entry both sides have.
+    let no_plan = PerEntryPlan::default();
     for conflict in &outcome.entry_conflicts {
         // Validation requires entries with non-empty deltas to have a
         // resolution entry; for empty deltas it allows the key to be
@@ -271,18 +277,18 @@ pub(super) fn apply_entry_conflict_resolutions(
             .entry_attachment_choices
             .get(&conflict.entry_id)
             .unwrap_or(&empty_attachment_choices);
-        let atts_auto: &[AttachmentAutoResolution] = outcome
+        let plan = outcome
             .per_entry
             .get(&conflict.entry_id)
-            .map_or(&[], |p| p.attachment_auto_resolutions.as_slice());
+            .unwrap_or(&no_plan);
         let icon_choice = resolution
             .entry_icon_choices
             .get(&conflict.entry_id)
             .copied();
         let mut merged = build_resolved_entry(
             conflict,
+            plan,
             field_choices,
-            atts_auto,
             attachment_choices,
             icon_choice,
             remap,
@@ -483,9 +489,15 @@ pub(super) fn apply_attachment_tombstones(
     );
 }
 
-/// Build the post-resolution entry: clone the local side, apply each
-/// `Remote`-chosen field from the conflict's `remote`, then stitch in
-/// the combined history plus a pre-merge snapshot of local.
+/// Build the post-resolution entry: clone the local side, apply what the
+/// classifier settled without the caller (`plan`: what only one side
+/// changed), then each `Remote`-chosen field from the conflict's `remote`,
+/// then stitch in the combined history plus a snapshot of each side the
+/// result differs from.
+///
+/// So a resolution never loses a change that wasn't in conflict. What the
+/// classifier doesn't compare ([`copy_uncompared`]) comes from the side
+/// edited later, or is local's if both were edited in the same second.
 ///
 /// `remap` translates any history record sourced from `conflict.remote`
 /// — its `Attachment::ref_id` values index into the remote vault's
@@ -495,13 +507,29 @@ pub(super) fn apply_attachment_tombstones(
 /// in v0.1) and need no translation.
 pub(super) fn build_resolved_entry(
     conflict: &EntryConflict,
+    plan: &PerEntryPlan,
     field_choices: &HashMap<String, ConflictSide>,
-    attachment_resolutions: &[AttachmentAutoResolution],
     attachment_choices: &HashMap<String, AttachmentChoice>,
     icon_choice: Option<ConflictSide>,
     remap: &mut BinaryPoolRemap<'_>,
 ) -> Entry {
     let mut merged = conflict.local.clone();
+    // Whole seconds, as the vault file keeps: one side's time can still be
+    // the finer one it was edited at, and the other device sees it rounded.
+    if later_wins(
+        second_resolution(conflict.local.times.last_modification_time),
+        second_resolution(conflict.remote.times.last_modification_time),
+    ) {
+        copy_uncompared(&mut merged, &conflict.remote);
+    }
+    overlay_auto_resolutions(
+        &mut merged,
+        Side::Local,
+        &conflict.local,
+        &conflict.remote,
+        &plan.field_auto_resolutions,
+        plan.icon_auto_resolution,
+    );
 
     for delta in &conflict.field_deltas {
         let choice = field_choices
@@ -547,7 +575,7 @@ pub(super) fn build_resolved_entry(
         &mut merged,
         &conflict.local,
         &conflict.remote,
-        attachment_resolutions,
+        &plan.attachment_auto_resolutions,
         remap,
     );
 

@@ -93,6 +93,26 @@ fn copy_custom_field(target: &mut Entry, source: &Entry, key: &str) {
     }
 }
 
+/// Copy what the classifier doesn't compare from `source` into `target`: the
+/// colours, URL override, base icon, quality check, auto-type, expiry and
+/// unknown XML. There is no verdict per part to go by, so these move
+/// together, from whichever version an apply path takes them from.
+///
+/// Left alone: the custom data and previous parent group. The first holds
+/// lists that are merged item by item, and the second goes with the entry's
+/// place in the tree.
+pub(crate) fn copy_uncompared(target: &mut Entry, source: &Entry) {
+    target.foreground_color.clone_from(&source.foreground_color);
+    target.background_color.clone_from(&source.background_color);
+    target.override_url.clone_from(&source.override_url);
+    target.icon_id = source.icon_id;
+    target.quality_check = source.quality_check;
+    target.auto_type.clone_from(&source.auto_type);
+    target.times.expires = source.times.expires;
+    target.times.expiry_time = source.times.expiry_time;
+    target.unknown_xml.clone_from(&source.unknown_xml);
+}
+
 /// Clear field `key`: empty a standard field slot in place, or drop the
 /// custom field entirely.
 pub(crate) fn remove_field(entry: &mut Entry, key: &str) {
