@@ -53,7 +53,11 @@ message before committing; when in doubt, leave it out.
   via the type system rather than checked at runtime.
 - **`#![forbid(unsafe_code)]` at the crate root.** No exceptions.
 - **Constant-time compare every hash / HMAC / keystream byte.**
-  The `subtle` crate is the default.
+  The `subtle` crate is the default. One exception: keepass-merge
+  compares and indexes records by content hash (tombstones, history
+  merge, ancestor search). Both sides of each comparison come from
+  vaults the process has already decrypted, so its timing tells nobody
+  anything new, and comparing every pair instead is quadratic.
 - **Error-collapse discipline (§4.8.7).** "Wrong key" and "corrupt ciphertext" surface as the *same* error variant wherever the check is keyed (header HMAC, decryption, padding, stream sentinel). Distinguishing them there leaks an oracle to an attacker. An *unkeyed* integrity check (the KDBX4 header SHA-256) may be reported distinctly, because its verdict is the same for every key; doing so tells callers the file is damaged rather than the credential wrong.
 
   On KDBX3, every failure from the outer decrypt up to and including hashed-block-stream verification collapses into `CryptoError::Decrypt`. KDBX3 has no header HMAC and no keyed MAC over the payload, so nothing proves the ciphertext intact before padding is checked; reporting a later failure (a malformed or mismatched block stream) distinctly would tell an attacker that a doctored ciphertext decrypted to valid padding, which is a CBC padding oracle. That is a limit of the format: it cannot tell a damaged payload from a wrong key without creating one. For the same reason the hashed-block stream must end exactly at its terminator: bytes after it are an error that collapses into `Decrypt`, because silently dropping them would let whether the file opens depend on whether appended ciphertext happens to decrypt to valid padding. Once the per-block SHA-256 (over plaintext an attacker cannot know) has verified, later failures (decompression, XML) may keep their own variants. KDBX4 is unaffected: it authenticates the ciphertext before decrypting it.

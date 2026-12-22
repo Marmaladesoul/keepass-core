@@ -71,12 +71,13 @@
 //! longer than the configured cap. `keepass-core`'s save path does
 //! the truncation; the merge crate doesn't read or enforce the cap.
 
-use std::collections::BTreeMap;
+use std::collections::hash_map::Entry as Slot;
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use chrono::{DateTime, Utc};
 use keepass_core::model::{Binary, Entry};
 
-use crate::hash::{ct_eq, ct_lt, entry_content_hash};
+use crate::hash::{ct_lt, entry_content_hash};
 use crate::time::second_resolution;
 
 type Mtime = Option<DateTime<Utc>>;
@@ -149,11 +150,14 @@ pub(crate) fn merge_histories(
     seconds.sort();
     seconds.dedup();
 
+    let no_records = SecondGroup::default();
     let mut out: Vec<Entry> = Vec::new();
     for second in seconds {
-        let local_group = local_groups.get(&second).map_or(&[][..], Vec::as_slice);
-        let remote_group = remote_groups.get(&second).map_or(&[][..], Vec::as_slice);
-        merge_group(local_group, remote_group, &mut out);
+        merge_group(
+            local_groups.get(&second).unwrap_or(&no_records),
+            remote_groups.get(&second).unwrap_or(&no_records),
+            &mut out,
+        );
     }
     out
 }
@@ -169,6 +173,40 @@ struct Record<'a> {
     emit: bool,
 }
 
+/// One side's records for one whole second, in the side's own order, each
+/// content hash held once (first occurrence kept).
+///
+/// Indexed by content hash, because one second (or the untimed group) can
+/// hold a side's whole history, and scanning it once per record would make
+/// the merge quadratic in the history's length. An index can't compare in
+/// constant time; it needn't, because a content hash isn't secret here
+/// (tombstones store it in the vault, and [`crate::tombstone::TombstoneSet`]
+/// is keyed by it too).
+#[derive(Debug, Default)]
+struct SecondGroup<'a> {
+    records: Vec<Record<'a>>,
+    /// Each record's position in `records`.
+    by_hash: HashMap<Hash, usize>,
+}
+
+impl<'a> SecondGroup<'a> {
+    /// Add `record` unless the group already holds its content.
+    fn push(&mut self, record: Record<'a>) {
+        if let Slot::Vacant(slot) = self.by_hash.entry(record.hash) {
+            slot.insert(self.records.len());
+            self.records.push(record);
+        }
+    }
+
+    fn get(&self, hash: &Hash) -> Option<&Record<'a>> {
+        self.by_hash.get(hash).map(|&at| &self.records[at])
+    }
+
+    fn holds(&self, hash: &Hash) -> bool {
+        self.by_hash.contains_key(hash)
+    }
+}
+
 /// One side's lineage (history, then current) grouped by whole-second
 /// mtime, each group in the side's own order and deduplicated by
 /// content hash (first occurrence kept).
@@ -176,18 +214,18 @@ fn group_by_second<'a>(
     side: Lineage<'a>,
     binaries: &[Binary],
     tombstones: &crate::tombstone::TombstoneSet,
-) -> BTreeMap<Mtime, Vec<Record<'a>>> {
+) -> BTreeMap<Mtime, SecondGroup<'a>> {
     let history = side.history.iter().map(|h| (h, binaries, true));
     let current = std::iter::once((side.current, side.current_binaries, false));
-    let mut by_second: BTreeMap<Mtime, Vec<Record<'a>>> = BTreeMap::new();
+    let mut by_second: BTreeMap<Mtime, SecondGroup<'a>> = BTreeMap::new();
     for (entry, pool, in_history) in history.chain(current) {
         let hash = entry_content_hash(entry, pool);
         let mtime = second_resolution(entry.times.last_modification_time);
         let emit = in_history && !tombstones.contains(&(mtime, hash));
-        let group = by_second.entry(mtime).or_default();
-        if !holds(group, &hash) {
-            group.push(Record { hash, entry, emit });
-        }
+        by_second
+            .entry(mtime)
+            .or_default()
+            .push(Record { hash, entry, emit });
     }
     by_second
 }
@@ -205,24 +243,34 @@ fn group_by_second<'a>(
 ///
 /// A taken record is emitted if either side's copy may be (local's
 /// first, so the output keeps local's full-precision mtime).
-fn merge_group(local: &[Record<'_>], remote: &[Record<'_>], out: &mut Vec<Entry>) {
-    let mut taken: Vec<Hash> = Vec::new();
-    let is_taken = |taken: &[Hash], r: &Record<'_>| taken.iter().any(|h| ct_eq(h, &r.hash));
+fn merge_group(local: &SecondGroup<'_>, remote: &SecondGroup<'_>, out: &mut Vec<Entry>) {
+    let mut taken: HashSet<Hash> = HashSet::new();
     let (mut li, mut ri) = (0, 0);
     loop {
-        while li < local.len() && is_taken(&taken, &local[li]) {
+        while local
+            .records
+            .get(li)
+            .is_some_and(|r| taken.contains(&r.hash))
+        {
             li += 1;
         }
-        while ri < remote.len() && is_taken(&taken, &remote[ri]) {
+        while remote
+            .records
+            .get(ri)
+            .is_some_and(|r| taken.contains(&r.hash))
+        {
             ri += 1;
         }
-        let hash = match (local.get(li), remote.get(ri)) {
+        let hash = match (local.records.get(li), remote.records.get(ri)) {
             (None, None) => break,
             (Some(l), None) => l.hash,
             (None, Some(r)) => r.hash,
             (Some(l), Some(r)) => {
-                let local_head_waits = holds(&remote[ri..], &l.hash);
-                let remote_head_waits = holds(&local[li..], &r.hash);
+                // Everything before a side's head is taken and neither head
+                // is, so a side that holds the other's head holds it at its
+                // own head or further on.
+                let local_head_waits = remote.holds(&l.hash);
+                let remote_head_waits = local.holds(&r.hash);
                 match (local_head_waits, remote_head_waits) {
                     (true, false) => r.hash,
                     (false, true) => l.hash,
@@ -235,28 +283,28 @@ fn merge_group(local: &[Record<'_>], remote: &[Record<'_>], out: &mut Vec<Entry>
                 }
             }
         };
-        taken.push(hash);
-        let emitted = local
-            .iter()
-            .chain(remote)
-            .find(|r| r.emit && ct_eq(&r.hash, &hash));
+        taken.insert(hash);
+        let emitted = [local, remote]
+            .into_iter()
+            .filter_map(|side| side.get(&hash))
+            .find(|r| r.emit);
         if let Some(record) = emitted {
             out.push(record.entry.clone());
         }
     }
 }
 
-/// Does `records` hold a record with content hash `hash`?
-fn holds(records: &[Record<'_>], hash: &Hash) -> bool {
-    records.iter().any(|r| ct_eq(&r.hash, hash))
-}
-
 #[cfg(test)]
 mod tests {
-    use super::{Lineage, merge_histories};
+    use std::time::{Duration, Instant};
+
+    use super::{Lineage, Mtime, Record, merge_histories};
+    use crate::hash::entry_content_hash;
+    use crate::time::second_resolution;
     use crate::tombstone::TombstoneSet;
     use chrono::{TimeZone, Timelike, Utc};
     use keepass_core::model::{CustomField, Entry, EntryId, Timestamps};
+    use proptest::prelude::*;
     use uuid::Uuid;
 
     fn at(year: i32, day: u32) -> Timestamps {
@@ -485,7 +533,6 @@ mod tests {
 
     #[test]
     fn tombstoned_record_is_filtered_even_when_only_one_side_has_it() {
-        use crate::hash::entry_content_hash;
         let a = snapshot("keep", at(2026, 1));
         let b = snapshot("drop", at(2026, 2));
         let mut tombstones = TombstoneSet::default();
@@ -557,7 +604,6 @@ mod tests {
 
     #[test]
     fn tombstoned_record_present_on_both_sides_is_still_filtered() {
-        use crate::hash::entry_content_hash;
         let s = snapshot("drop", at(2026, 1));
         let mut tombstones = TombstoneSet::default();
         tombstones.insert((s.times.last_modification_time, entry_content_hash(&s, &[])));
@@ -571,5 +617,129 @@ mod tests {
             out.is_empty(),
             "presence on both sides shouldn't override a tombstone"
         );
+    }
+
+    /// [`merge_histories`] written with plain scans over the same records:
+    /// the reference the indexed merge must agree with.
+    fn merge_by_scanning(
+        local: Lineage<'_>,
+        remote: Lineage<'_>,
+        tombstones: &TombstoneSet,
+    ) -> Vec<Entry> {
+        fn records_in<'a>(
+            side: Lineage<'a>,
+            second: Mtime,
+            tombstones: &TombstoneSet,
+        ) -> Vec<Record<'a>> {
+            let history = side.history.iter().map(|e| (e, true));
+            let mut records: Vec<Record<'a>> = Vec::new();
+            for (entry, in_history) in history.chain(std::iter::once((side.current, false))) {
+                let hash = entry_content_hash(entry, &[]);
+                if second_resolution(entry.times.last_modification_time) == second
+                    && records.iter().all(|r| r.hash != hash)
+                {
+                    let emit = in_history && !tombstones.contains(&(second, hash));
+                    records.push(Record { hash, entry, emit });
+                }
+            }
+            records
+        }
+
+        let mut seconds: Vec<Mtime> = [local, remote]
+            .iter()
+            .flat_map(|side| side.history.iter().chain(std::iter::once(side.current)))
+            .map(|e| second_resolution(e.times.last_modification_time))
+            .collect();
+        seconds.sort();
+        seconds.dedup();
+
+        let mut out = Vec::new();
+        for second in seconds {
+            let mut l = records_in(local, second, tombstones);
+            let mut r = records_in(remote, second, tombstones);
+            loop {
+                let hash = match (l.first(), r.first()) {
+                    (None, None) => break,
+                    (Some(only), None) | (None, Some(only)) => only.hash,
+                    (Some(a), Some(b)) => {
+                        let a_waits = r.iter().any(|x| x.hash == a.hash);
+                        let b_waits = l.iter().any(|x| x.hash == b.hash);
+                        match (a_waits, b_waits) {
+                            (true, false) => b.hash,
+                            (false, true) => a.hash,
+                            _ => a.hash.min(b.hash),
+                        }
+                    }
+                };
+                let emitted = l.iter().chain(&r).find(|x| x.emit && x.hash == hash);
+                out.extend(emitted.map(|x| x.entry.clone()));
+                l.retain(|x| x.hash != hash);
+                r.retain(|x| x.hash != hash);
+            }
+        }
+        out
+    }
+
+    /// Snapshots drawn from few contents and few seconds, some untimed and
+    /// some with a sub-second part, so records collide within a side and
+    /// across the two.
+    fn any_snapshot() -> impl Strategy<Value = Entry> {
+        (0u8..8, prop::option::of(0u32..3), 0u32..2).prop_map(|(content, sec, half)| {
+            let times = sec.map_or_else(Timestamps::default, |s| at_secs(s, half * 500_000_000));
+            snapshot(&content.to_string(), times)
+        })
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(512))]
+
+        #[test]
+        fn indexing_by_hash_changes_no_result(
+            local_history in prop::collection::vec(any_snapshot(), 0..16),
+            local_current in any_snapshot(),
+            remote_history in prop::collection::vec(any_snapshot(), 0..16),
+            remote_current in any_snapshot(),
+            tombstoned in prop::collection::vec(any_snapshot(), 0..4),
+        ) {
+            let tombstones: TombstoneSet = tombstoned
+                .iter()
+                .map(|e| {
+                    let second = second_resolution(e.times.last_modification_time);
+                    (second, entry_content_hash(e, &[]))
+                })
+                .collect();
+            let local = Lineage {
+                history: &local_history,
+                current: &local_current,
+                current_binaries: &[],
+            };
+            let remote = Lineage {
+                history: &remote_history,
+                current: &remote_current,
+                current_binaries: &[],
+            };
+            prop_assert_eq!(
+                merge_histories(local, remote, &[], &tombstones),
+                merge_by_scanning(local, remote, &tombstones)
+            );
+        }
+    }
+
+    /// The merge stays linear in the records sharing one second: scanning
+    /// the group once per record takes minutes at this length.
+    #[test]
+    fn a_long_untimed_history_merges_promptly() {
+        const RECORDS: usize = 30_000;
+        const TIME_LIMIT: Duration = Duration::from_secs(60);
+        let untimed = |side: &str| -> Vec<Entry> {
+            (0..RECORDS)
+                .map(|i| snapshot(&format!("{side}{i}"), Timestamps::default()))
+                .collect()
+        };
+        let (local, remote) = (untimed("l"), untimed("r"));
+        let start = Instant::now();
+        let out = merge(&local, &remote, &[], &no_tombstones());
+        assert_eq!(out.len(), 2 * RECORDS);
+        assert!(start.elapsed() < TIME_LIMIT, "took {:?}", start.elapsed());
     }
 }
