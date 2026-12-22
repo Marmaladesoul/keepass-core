@@ -1551,10 +1551,11 @@ fn is_meta_singleton_child(name: &str) -> bool {
 /// end tag.
 ///
 /// Characters XML doesn't allow (see [`is_kdbx_text_char`]) are left
-/// out as the subtree is captured, whether written raw, as a character
-/// reference, or as a reference that names no character, in text,
-/// attribute values, CDATA and comments alike; see [`legal_escaped`].
-/// So the encoder, which writes a capture back verbatim, never writes
+/// out of text and attribute values as the subtree is captured, whether
+/// written raw, as a character reference, or as a reference that names
+/// no character; see [`legal_escaped`]. In CDATA and comments a space
+/// takes the place of each; see [`with_spaces_for_illegal_chars`]. So
+/// the encoder, which writes a capture back verbatim, never writes
 /// them. The file is never refused over one.
 fn capture_unknown_subtree<R: std::io::BufRead>(
     reader: &mut BudgetedReader<R>,
@@ -1613,12 +1614,12 @@ fn capture_unknown_subtree<R: std::io::BufRead>(
             Event::Empty(e) => write(&mut out, Event::Empty(legal_start(reader, e)?))?,
             Event::CData(t) => {
                 let text = t.decode().map_err(|e| XmlError::Malformed(e.to_string()))?;
-                let legal = without_illegal_chars(&text).into_owned();
+                let legal = with_spaces_for_illegal_chars(&text);
                 write(&mut out, Event::CData(BytesCData::new(legal)))?;
             }
             Event::Comment(t) => {
                 let text = t.decode().map_err(|e| XmlError::Malformed(e.to_string()))?;
-                let legal = without_illegal_chars(&text).into_owned();
+                let legal = with_spaces_for_illegal_chars(&text);
                 write(&mut out, Event::Comment(BytesText::from_escaped(legal)))?;
             }
             Event::Eof => {
@@ -1824,6 +1825,16 @@ fn without_illegal_chars(text: &str) -> Cow<'_, str> {
     } else {
         Cow::Owned(text.chars().filter(|&c| is_kdbx_text_char(c)).collect())
     }
+}
+
+/// `text` with a space in place of each character that isn't KDBX text
+/// ([`is_kdbx_text_char`]), for a CDATA section or comment. Leaving the
+/// character out instead could join what it kept apart into the `]]>` or
+/// `-->` that ends the section, turning the rest of it into elements.
+fn with_spaces_for_illegal_chars(text: &str) -> String {
+    text.chars()
+        .map(|c| if is_kdbx_text_char(c) { c } else { ' ' })
+        .collect()
 }
 
 /// Allowlist of `<Meta>` child tag names the decoder produces typed
@@ -4026,7 +4037,7 @@ mod tests {
         };
         assert_eq!(
             raw("Ext"),
-            "<Ext a=\"xy&#x263A;\">t&amp;&#x1F600;&#xD;u<![CDATA[cd]]><!--no--><In b=\"\"/></Ext>"
+            "<Ext a=\"xy&#x263A;\">t&amp;&#x1F600;&#xD;u<![CDATA[c d]]><!--n o--><In b=\"\"/></Ext>"
         );
         assert_eq!(raw("Flag"), "<Flag v=\"\"/>");
         let bytes = crate::xml::encoder::encode_vault(&once).expect("encode");
