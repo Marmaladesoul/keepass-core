@@ -18,13 +18,13 @@
 //! See `internal design notes` in the Keys repo
 //! for the broader design rationale and use cases.
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use chrono::{DateTime, Utc};
 use keepass_core::model::{Binary, CustomDataItem, Entry};
 use serde::{Deserialize, Serialize};
 
-use crate::hash::entry_content_hash;
+use crate::hash::{entry_content_hash, entry_content_hash_with_attachments_protected};
 use crate::or_set::{
     OrSetMember, TombstoneMember, earliest_wins, read_custom_data_slot, union_by_key,
     write_custom_data_slot,
@@ -106,9 +106,63 @@ pub struct HistoryTombstone {
     pub reason: TombstoneReason,
 }
 
-/// Compact form of a tombstone list, suitable for the
-/// [`crate::history_merge::merge_histories`] filter step.
-pub(crate) type TombstoneSet = HashSet<(Option<DateTime<Utc>>, [u8; 32])>;
+/// One version of an entry, as a [`HistoryTombstone`] names it: its
+/// modification time, at second resolution, and content hash.
+pub(crate) type VersionIdentity = (Option<DateTime<Utc>>, [u8; 32]);
+
+/// A tombstone list as a lookup, by the second of the versions it names.
+#[derive(Debug, Default)]
+pub(crate) struct TombstoneSet(HashMap<Option<DateTime<Utc>>, HashSet<[u8; 32]>>);
+
+impl TombstoneSet {
+    /// The identity under which a tombstone here names `version`, whose
+    /// content hash is `hash` and whose attachments are in `binaries`.
+    ///
+    /// The hash covers each attachment's `protected` flag, which says how a
+    /// file stores the bytes, and which another app may not keep when it
+    /// saves. So a version is also looked up as if all its attachments had
+    /// the flag, or none did: otherwise a deletion wouldn't hold for a copy
+    /// that such an app has saved since, or before. (A version whose
+    /// attachments had the flag only in part isn't matched once it is lost.)
+    pub(crate) fn naming(
+        &self,
+        version: &Entry,
+        hash: [u8; 32],
+        binaries: &[Binary],
+    ) -> Option<VersionIdentity> {
+        let second = crate::time::second_resolution(version.times.last_modification_time);
+        let named = self.0.get(&second)?;
+        let hash = if named.contains(&hash) || version.attachments.is_empty() {
+            hash
+        } else {
+            [true, false]
+                .map(|p| entry_content_hash_with_attachments_protected(version, binaries, p))
+                .into_iter()
+                .find(|hash| named.contains(hash))?
+        };
+        named.contains(&hash).then_some((second, hash))
+    }
+
+    pub(crate) fn contains(&self, (second, hash): &VersionIdentity) -> bool {
+        self.0.get(second).is_some_and(|named| named.contains(hash))
+    }
+
+    pub(crate) fn iter(&self) -> impl Iterator<Item = VersionIdentity> + '_ {
+        self.0
+            .iter()
+            .flat_map(|(second, named)| named.iter().map(|hash| (*second, *hash)))
+    }
+}
+
+impl FromIterator<VersionIdentity> for TombstoneSet {
+    fn from_iter<I: IntoIterator<Item = VersionIdentity>>(identities: I) -> Self {
+        let mut set = Self::default();
+        for (second, hash) in identities {
+            set.0.entry(second).or_default().insert(hash);
+        }
+        set
+    }
+}
 
 /// Errors that can occur while reading or modifying an entry's
 /// tombstone list.
@@ -176,6 +230,13 @@ pub(crate) fn union_history_tombstones(
     union_by_key(a, b, |t| (t.mtime, t.hash), earliest_wins)
 }
 
+impl HistoryTombstone {
+    /// The version this names.
+    fn identity(&self) -> VersionIdentity {
+        (crate::time::second_resolution(self.mtime), self.hash)
+    }
+}
+
 impl OrSetMember for HistoryTombstone {
     fn issued_at(&self) -> DateTime<Utc> {
         self.at
@@ -202,10 +263,7 @@ impl TombstoneMember for HistoryTombstone {
 /// vice-versa). See `the design notes` Bug A.
 #[must_use]
 pub(crate) fn tombstone_set(tombstones: &[HistoryTombstone]) -> TombstoneSet {
-    tombstones
-        .iter()
-        .map(|t| (crate::time::second_resolution(t.mtime), t.hash))
-        .collect()
+    tombstones.iter().map(HistoryTombstone::identity).collect()
 }
 
 // ---------------------------------------------------------------------------
@@ -266,24 +324,25 @@ pub fn add_history_tombstone(
 }
 
 /// Propagate history-record deletions from a peer copy of the same
-/// entry onto `entry`, in place.
+/// entry onto `entry`, in place, where the two copies' versions haven't
+/// been merged: an entry whose conflict is held. (Once they are,
+/// [`fold_entry_history`] carries the deletions and the history both.)
 ///
-/// This is the single-entry, peer-pull twin of the disk-reconcile
-/// pre-pass `union_history_tombstones_across_entries` (private, in
-/// `apply/tree.rs`): the lazy-conflict ingest path (`ingest_peer` in
-/// the engine) classifies an entry that differs *only* in its history
-/// tombstones as `InSync` and skips it, so a "scrub this old version"
-/// deletion never reaches the peer. Calling this for every shared entry
-/// — regardless of the surrounding merge verdict — closes that gap.
+/// Only the tombstones of versions `entry` holds are taken from the peer.
+/// The others are of versions the peer went through and `entry` didn't,
+/// and a tombstone says that a lineage went through a version: it can make
+/// that version the common ancestor with a third copy, against which
+/// `entry` would seem to have undone it. They come with the peer's history
+/// once the conflict is settled.
 ///
 /// Steps, all delegating to the canonical OR-set helpers so the two
 /// ingest paths can't drift on the CRDT:
 ///
-/// 1. Union both entries' `keys.history_tombstones.v1` lists
+/// 1. Union `entry`'s `keys.history_tombstones.v1` list with those of the
+///    peer's that name a version `entry` holds
 ///    (`union_history_tombstones`).
 /// 2. Drop from `entry.history` every record matching a unioned
-///    tombstone by `(second-resolution mtime, content hash)`
-///    (`tombstone_set` + `entry_content_hash`).
+///    tombstone (`TombstoneSet::naming`).
 /// 3. Write the unioned set back to `entry.custom_data`
 ///    (`None` last-modified — this is a pure merge step, no wall-clock).
 ///
@@ -319,18 +378,27 @@ pub fn reconcile_history_tombstones(
         return Ok(false);
     }
 
+    let named_by = |set: &TombstoneSet, version: &Entry| {
+        set.naming(version, entry_content_hash(version, binaries), binaries)
+    };
+    let peer_set = tombstone_set(&peer_ts);
+    let held: HashSet<VersionIdentity> = entry
+        .history
+        .iter()
+        .chain(std::iter::once(&*entry))
+        .filter_map(|version| named_by(&peer_set, version))
+        .collect();
+    let peer_ts: Vec<HistoryTombstone> = peer_ts
+        .into_iter()
+        .filter(|t| held.contains(&t.identity()))
+        .collect();
+
     let unioned = union_history_tombstones(&local_ts, &peer_ts);
     let ts_set = tombstone_set(&unioned);
 
-    // Prune local history records the unioned set tombstones. Second-
-    // resolution mtime to match `tombstone_set`'s coarsened keys (the
-    // KDBX round trip floors mtimes to whole seconds).
+    // Prune local history records the unioned set tombstones.
     let before = entry.history.len();
-    entry.history.retain(|h| {
-        let hash = entry_content_hash(h, binaries);
-        let mtime = crate::time::second_resolution(h.times.last_modification_time);
-        !ts_set.contains(&(mtime, hash))
-    });
+    entry.history.retain(|h| named_by(&ts_set, h).is_none());
     let pruned = entry.history.len() != before;
 
     // Did the tombstone list itself grow / change? Compare against the

@@ -660,9 +660,10 @@ pub(super) fn build_resolved_entry(
 /// states in `<History>`, EXCEPT whichever became the resolved value (that
 /// side is the live entry, not history). So "keep ours" preserves *theirs*,
 /// "keep theirs" preserves *ours*, and a per-field mix preserves both — and
-/// there is never a redundant history copy of the chosen value. (Previously
-/// only local's pre-state was snapshotted, which duplicated the current value
-/// on a keep-ours resolution and silently dropped the rejected "theirs".)
+/// there is no history copy of a chosen value the live entry holds whole.
+/// (Previously only local's pre-state was snapshotted, which duplicated the
+/// current value on a keep-ours resolution and silently dropped the rejected
+/// "theirs".)
 fn keep_replaced_versions(
     history: &mut Vec<Entry>,
     merged: &Entry,
@@ -685,7 +686,10 @@ fn keep_replaced_versions(
         // KDBX round-trips would otherwise push a pre-merge snapshot alongside
         // its already-merged twin (Bug A history bloat — see `the design notes`).
         let snapshot_mtime = second_resolution(snapshot.times.last_modification_time);
-        if tombstones.contains(&(snapshot_mtime, snapshot_hash)) {
+        if tombstones
+            .naming(&snapshot, snapshot_hash, local_binaries)
+            .is_some()
+        {
             continue;
         }
         let already_present = history.iter().any(|h| {
