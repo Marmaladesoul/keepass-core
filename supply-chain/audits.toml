@@ -25,6 +25,18 @@ criteria = "safe-to-deploy"
 delta = "1.1.9 -> 1.1.11"
 notes = "Published package diff reviewed by two independent reviewers; byte-identical to upstream tag v1.1.11 (cd06529), released through the project's crates.io trusted-publishing workflow. no_std refactor in safe code, cloudflare backend removed, no net new unsafe, build script or I/O. Default features still compile only miniz_oxide and crc32fast: the new runtime_detection default only enables zlib-rs?/std weakly, so zlib-rs is locked but not built. The gzip read path now rejects a truncated deflate stream with UnexpectedEof one step earlier; header, CRC and trailing-data handling are unchanged."
 
+[[audits.getrandom]]
+who = "Marmalade Soul"
+criteria = "safe-to-deploy"
+delta = "0.4.3 -> 0.4.4"
+notes = "Published package diff reviewed by two independent reviewers; package matches upstream rust-random/getrandom at tag v0.4.4 (c825e843), trusted publishing. macOS moves from getentropy to CCRandomGenerateBytes, the call iOS already used; the Linux, Android and Windows backends are unchanged, and no path reports success with unfilled bytes. build.rs is unchanged. No new unsafe sites on supported targets, and no I/O or new dependencies."
+
+[[audits.libc]]
+who = "Marmalade Soul"
+criteria = "safe-to-deploy"
+delta = "0.2.186 -> 0.2.191"
+notes = "Published package diff reviewed by two independent reviewers; package matches upstream rust-lang/libc at tag 0.2.191 (ccc2ff4a), trusted publishing. Mostly declarations moved into src/new. build.rs was rewritten and read in full: it runs only processes 0.2.186 already ran, writes no files, uses no network and emits no linker directives. The entropy, memory-locking, file, poll and errno declarations were compared and are unchanged on macOS, iOS, Linux, Android and Windows; other targets were only scanned for function bodies and link attributes. No assembly, binary content or new dependencies."
+
 [[audits.miniz_oxide]]
 who = "Marmalade Soul"
 criteria = "safe-to-deploy"
@@ -36,6 +48,12 @@ who = "Marmalade Soul"
 criteria = "safe-to-deploy"
 delta = "0.2.17 -> 0.2.19"
 notes = "Published package diff reviewed (fast lane: every earlier release is yanked upstream for a pin_project! soundness fix). 0.2.19 only tightens macro input parsing: it rejects project_replace with PinnedDrop, a hand-written Drop alongside a cfg-disabled or wrong-type PinnedDrop, non-Unpin !X, and Drop on unsized types. The only new emitted unsafe is a method-less marker trait impl, plus safe compile-time checks. No build script, I/O or runtime dependencies; matches tag v0.2.19, trusted-published from taiki-e/pin-project-lite."
+
+[[audits.r-efi]]
+who = "Marmalade Soul"
+criteria = "safe-to-deploy"
+delta = "6.0.0 -> 7.2.0"
+notes = "Published package diff reviewed by two independent reviewers; package matches upstream r-efi/r-efi at tag v7.2.0 (c0371abf), published manually by the same sole owner as 6.0.0. Adds UEFI protocol and table definitions; one field renamed with the same layout, and the RNG protocol file is unchanged. UEFI targets only. No build script, assembly, I/O or new dependencies."
 
 [[audits.serde]]
 who = "Marmalade Soul"
