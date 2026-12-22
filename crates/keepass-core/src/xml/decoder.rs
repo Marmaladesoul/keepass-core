@@ -4041,6 +4041,44 @@ mod tests {
         assert_eq!(twice.meta.unknown_xml, once.meta.unknown_xml);
     }
 
+    /// A forbidden character between the characters of `]]>` or `-->` can't
+    /// be left out and nothing put in its place: what follows would no
+    /// longer be inside the section or the comment once saved.
+    #[test]
+    fn a_cleaned_cdata_section_or_comment_still_ends_where_it_did() {
+        for held in [
+            "<![CDATA[a]\u{1}]>b<In/>c]]>",
+            "<![CDATA[a]]\u{1}>b<In/>c]]>",
+            "<!--a-\u{1}->b<In/>c-->",
+            "<!--a--\u{1}>b<In/>c-->",
+            "<!--\u{1}>b<In/>c-->",
+            "<!--\u{FFFF}->b<In/>c-->",
+        ] {
+            let xml = format!(
+                "<KeePassFile><Meta><Generator>G</Generator><Ext>{held}</Ext></Meta>\
+                 <Root><Group><UUID>AAAAAAAAAAAAAAAAAAAAAA==</UUID><Name>R</Name></Group></Root></KeePassFile>"
+            );
+            let once = decode_vault(xml.as_bytes()).expect("the file opens");
+            let bytes = crate::xml::encoder::encode_vault(&once).expect("encode");
+            let mut reader = Reader::from_reader(bytes.as_slice());
+            let mut buf = Vec::new();
+            let mut inside = Vec::new();
+            loop {
+                match reader.read_event_into(&mut buf).expect("well-formed") {
+                    Event::Start(e) if e.name().as_ref() == b"Ext" => inside.push("start"),
+                    Event::End(e) if e.name().as_ref() == b"Ext" => break,
+                    _ if inside.is_empty() => {}
+                    Event::CData(_) | Event::Comment(_) => inside.push("held"),
+                    _ => inside.push("escaped"),
+                }
+                buf.clear();
+            }
+            assert_eq!(inside, ["start", "held"], "{held:?}");
+            let twice = decode_vault(&bytes).expect("re-decode");
+            assert_eq!(twice.meta.unknown_xml, once.meta.unknown_xml, "{held:?}");
+        }
+    }
+
     #[test]
     fn a_cleaned_attribute_holding_a_double_quote_saves_a_file_that_opens() {
         let xml = "<KeePassFile><Meta><Generator>G</Generator>\
