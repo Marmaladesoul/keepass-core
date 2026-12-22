@@ -432,12 +432,10 @@ pub(crate) fn normalise_xml_line_endings(s: String) -> String {
 /// among them) emit `,`. We accept either interchangeably. Empty and
 /// whitespace-only segments are dropped; surrounding whitespace on each
 /// tag is trimmed.
-pub(crate) fn parse_tags(raw: &str) -> Vec<String> {
+pub(crate) fn tags_in(raw: &str) -> impl Iterator<Item = &str> {
     raw.split([';', ','])
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .map(ToOwned::to_owned)
-        .collect()
 }
 
 // ---------------------------------------------------------------------------

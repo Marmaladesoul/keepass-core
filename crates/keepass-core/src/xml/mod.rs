@@ -62,15 +62,42 @@ pub(crate) const MAX_KDBX3_BINARY_POOL_BYTES: usize = 1024 * 1024 * 1024;
 /// [`decode_vault`] or [`decode_vault_with_cipher`], which no payload
 /// limit has seen.
 ///
-/// It is a size bound, not a cost bound. A real vault's XML is dominated
-/// by entry versions: KeePass copies the whole entry, notes and custom
-/// fields included, into each history item, so a version costs from a
-/// few hundred bytes to tens of kilobytes, and 256 MiB leaves room for
-/// any real vault. But XML built from many tiny elements decodes to tens
-/// of times its own size in memory, so a hostile document within the
-/// limit can still ask for several gigabytes; bounding that needs a
-/// budget on the number of elements decoded, which this limit is not.
+/// A real vault's XML is dominated by entry versions: KeePass copies the
+/// whole entry, notes and custom fields included, into each history item,
+/// so a version costs from several hundred bytes to tens of kilobytes, and
+/// 256 MiB leaves room for any real vault. It bounds the document's text;
+/// what the decoder builds around that text is held to
+/// [`MAX_STRUCTURE_BYTES`].
 pub(crate) const MAX_XML_BYTES: usize = 256 * 1024 * 1024;
+
+/// The most memory the items the decoder collects may take: every entry
+/// version, group, field, tag, attachment reference, unknown element and
+/// so on, at the size of its type. Their text counts only where cleaning
+/// it can make it longer than the XML it came from.
+///
+/// XML built from tiny elements decodes to far more than its own size.
+/// Measured on 64-bit, empty entries took 103 times the document's size at
+/// their peak, empty groups 61 times and one-letter tags 24 times, so
+/// within [`MAX_XML_BYTES`] a hostile document could ask for about 26 GiB.
+///
+/// Set to [`MAX_XML_BYTES`] because a real vault's items take less than
+/// the XML they are read from: a KeePass writer spends 600 bytes or more on
+/// even an empty entry version (its UUID, times, five standard fields and
+/// auto-type), which decodes to under 600 bytes of items. Measured vaults
+/// (bare entries, full histories, long notes, many custom fields) came to
+/// between 0.14 and 0.85 of their XML. Some items outweigh theirs: a
+/// one-letter tag by six times or more, and an entry without times, which
+/// only this crate's encoder writes, by about 1.7. So a vault can reach
+/// this limit before the one on its XML, but not without hundreds of
+/// thousands of entry versions or groups.
+///
+/// Peak memory runs to about three times what is counted here, as lists
+/// double when they grow and short strings are rounded up by the
+/// allocator, so a hostile document's items take roughly a gigabyte at
+/// most. Its text comes on top, copied while it is read: the worst shapes
+/// measured peaked at 1.6 GiB. The KDBX3 attachment pool has a limit of
+/// its own.
+pub(crate) const MAX_STRUCTURE_BYTES: usize = MAX_XML_BYTES;
 
 /// The deepest `<Group>` nesting a document may hold, counting the root
 /// group as the first level.
