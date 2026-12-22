@@ -18,6 +18,8 @@
 
 use keepass_core::model::{CustomField, Entry};
 
+use crate::entry_merge::Side;
+
 /// Canonical KDBX names of the standard string fields, in KDBX XML order.
 /// The single source of truth for "which fields are standard"; every
 /// name→slot accessor below matches exactly this set.
@@ -93,14 +95,46 @@ fn copy_custom_field(target: &mut Entry, source: &Entry, key: &str) {
     }
 }
 
+/// Give `merged`, a clone of the `cloned` side, each field and the icon that
+/// the classifier settled for the other side: a change only that side made.
+/// The clone alone would silently lose them. Every merge of two
+/// versions into one goes through here, a resolved conflict included.
+///
+/// [`copy_field`] both takes a value and clears a custom field the winning
+/// side no longer has. `custom_icons` pool reconciliation is the
+/// caller's responsibility.
+pub(crate) fn overlay_auto_resolutions(
+    merged: &mut Entry,
+    cloned: Side,
+    local: &Entry,
+    remote: &Entry,
+    fields: &[(String, Side)],
+    icon: Option<Side>,
+) {
+    let entry_of = |side: Side| match side {
+        Side::Local => local,
+        Side::Remote => remote,
+    };
+    for (key, side) in fields {
+        if *side != cloned {
+            copy_field(merged, entry_of(*side), key);
+        }
+    }
+    if let Some(side) = icon
+        && side != cloned
+    {
+        merged.custom_icon_uuid = entry_of(side).custom_icon_uuid;
+    }
+}
+
 /// Copy what the classifier doesn't compare from `source` into `target`: the
 /// colours, URL override, base icon, quality check, auto-type, expiry and
 /// unknown XML. There is no verdict per part to go by, so these move
 /// together, from whichever version an apply path takes them from.
 ///
-/// Left alone: the custom data and previous parent group. The first holds
-/// lists that are merged item by item, and the second goes with the entry's
-/// place in the tree.
+/// Left alone: the previous parent group, which goes with the entry's place
+/// in the tree; the usage count; and the custom data. The merge's own lists in
+/// there are merged separately, but any other item stays the target's.
 pub(crate) fn copy_uncompared(target: &mut Entry, source: &Entry) {
     target.foreground_color.clone_from(&source.foreground_color);
     target.background_color.clone_from(&source.background_color);
@@ -111,6 +145,14 @@ pub(crate) fn copy_uncompared(target: &mut Entry, source: &Entry) {
     target.times.expires = source.times.expires;
     target.times.expiry_time = source.times.expiry_time;
     target.unknown_xml.clone_from(&source.unknown_xml);
+}
+
+/// Whether `a` and `b` agree on everything [`copy_uncompared`] copies. The
+/// content hash can't tell: it doesn't cover any of it.
+pub(crate) fn same_uncompared(a: &Entry, b: &Entry) -> bool {
+    let mut copied = a.clone();
+    copy_uncompared(&mut copied, b);
+    copied == *a
 }
 
 /// Clear field `key`: empty a standard field slot in place, or drop the

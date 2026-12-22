@@ -15,11 +15,12 @@ use std::collections::{HashMap, HashSet};
 use keepass_core::model::{Binary, DeletedObject, Entry, EntryId, Group};
 use uuid::Uuid;
 
-use crate::apply::tree::overlay_auto_resolutions;
 use crate::binary_pool::BinaryPoolRemap;
 use crate::conflict::{AttachmentDelta, AttachmentDeltaKind, EntryConflict, FieldDeltaKind};
 use crate::entry_merge::{AttachmentAutoResolution, Side};
-use crate::field_access::{copy_field, copy_uncompared, remove_field};
+use crate::field_access::{
+    copy_field, copy_uncompared, overlay_auto_resolutions, remove_field, same_uncompared,
+};
 use crate::hash::{entry_content_hash, sha256};
 use crate::history_merge::{Lineage, merge_histories};
 use crate::or_set::{BothSlots, read_both_slots, settle_slot};
@@ -495,9 +496,10 @@ pub(super) fn apply_attachment_tombstones(
 /// then stitch in the combined history plus a snapshot of each side the
 /// result differs from.
 ///
-/// So a resolution never loses a change that wasn't in conflict. What the
-/// classifier doesn't compare ([`copy_uncompared`]) comes from the side
-/// edited later, or is local's if both were edited in the same second.
+/// So a resolution never loses a change the classifier saw on one side only.
+/// What it doesn't compare ([`copy_uncompared`]) comes from the side
+/// edited later, or is local's if both were edited in the same second; the
+/// other side's stays in the history.
 ///
 /// `remap` translates any history record sourced from `conflict.remote`
 /// — its `Attachment::ref_id` values index into the remote vault's
@@ -515,7 +517,7 @@ pub(super) fn build_resolved_entry(
 ) -> Entry {
     let mut merged = conflict.local.clone();
     // Whole seconds, as the vault file keeps: one side's time can still be
-    // the finer one it was edited at, and the other device sees it rounded.
+    // the finer one it was edited at, and the other device sees it cut to the second.
     if later_wins(
         second_resolution(conflict.local.times.last_modification_time),
         second_resolution(conflict.remote.times.last_modification_time),
@@ -646,8 +648,10 @@ pub(super) fn build_resolved_entry(
     for snapshot in [local_current, rebound_remote_current] {
         let snapshot_hash = entry_content_hash(&snapshot, local_binaries);
         // The side that became the resolved value lives as `merged`, not as a
-        // history record — skip it (this is the redundant-copy fix).
-        if snapshot_hash == merged_hash {
+        // history record — skip it (this is the redundant-copy fix). Only if
+        // it lives there whole: with the other side's colours or expiry, say,
+        // the history is the one place its own are left.
+        if snapshot_hash == merged_hash && same_uncompared(&merged, &snapshot) {
             continue;
         }
         // Second-resolution mtime comparison, matching `build_merged_entry`

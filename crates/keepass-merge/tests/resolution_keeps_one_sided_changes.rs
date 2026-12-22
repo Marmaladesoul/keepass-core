@@ -13,7 +13,10 @@ use chrono::{DateTime, TimeDelta, TimeZone, Utc};
 use keepass_core::model::{
     Attachment, AutoType, Binary, CustomField, Entry, EntryId, GroupId, UnknownElement, Vault,
 };
-use keepass_merge::{ConflictSide, MergeOutcome, Resolution, apply_merge, merge};
+use keepass_merge::{
+    ConflictSide, MergeOutcome, ParkConflictsConfig, Resolution, apply_merge,
+    apply_merge_park_conflicts, merge,
+};
 use proptest::prelude::*;
 use uuid::Uuid;
 
@@ -275,7 +278,7 @@ fn what_isnt_compared_comes_from_the_later_edit() {
 }
 
 /// Within one second there is no later edit to go by, however fine the time
-/// one side still has: the other device sees it rounded.
+/// one side still has: the other device sees it cut to the second.
 #[test]
 fn the_same_second_is_no_later_edit() {
     let coloured = |notes, color: &str, millis| {
@@ -310,6 +313,78 @@ fn a_version_the_result_differs_from_stays_in_history() {
         assert_eq!(resolved.password, "new password");
         let history: Vec<_> = resolved.history.iter().map(|h| h.notes.as_str()).collect();
         assert_eq!(history, kept, "notes from {choice:?}");
+    }
+}
+
+/// The result can have one side's fields and the other's colours. The first
+/// side is then in neither whole, so it stays in the history with its own.
+#[test]
+fn a_version_that_lost_only_its_colours_stays_in_history() {
+    let coloured = |day, notes, color: &str| {
+        let mut e = edited(day, notes, None);
+        e.foreground_color = color.into();
+        e
+    };
+    for (choice, local_day, remote_day) in
+        [(ConflictSide::Local, 2, 3), (ConflictSide::Remote, 3, 2)]
+    {
+        let local = coloured(local_day, LOCAL_NOTES, "#AAAAAA");
+        let remote = coloured(remote_day, REMOTE_NOTES, "#BBBBBB");
+        let (resolved, _) = resolve(local, remote, choice);
+        let versions: BTreeSet<_> = std::iter::once(&resolved)
+            .chain(&resolved.history)
+            .map(|e| (e.notes.as_str(), e.foreground_color.as_str()))
+            .collect();
+        assert!(versions.contains(&(LOCAL_NOTES, "#AAAAAA")), "{versions:?}");
+        assert!(
+            versions.contains(&(REMOTE_NOTES, "#BBBBBB")),
+            "{versions:?}"
+        );
+        assert_eq!(resolved.notes, notes_of(choice));
+    }
+}
+
+/// Holding a conflict open settles the rest in the same way, and doing it
+/// again changes nothing.
+#[test]
+fn holding_a_conflict_open_takes_the_other_changes_once() {
+    let new_password: fn(&mut Entry) = |e| {
+        e.password = "new password".into();
+        e.foreground_color = "#BBBBBB".into();
+    };
+    let mut local = vault(edited(2, LOCAL_NOTES, None));
+    let remote = vault(edited(3, REMOTE_NOTES, Some(new_password)));
+    let config = ParkConflictsConfig::with_now(at(4).unwrap());
+    let hold = |local: &mut Vault| {
+        let outcome = merge(local, &remote).expect("merge");
+        let report = apply_merge_park_conflicts(local, &remote, &outcome, &config).expect("hold");
+        assert_eq!(report.entries_with_parked_conflict.len(), 1);
+    };
+    hold(&mut local);
+    let held = local.root.entries[0].clone();
+    assert_eq!(held.notes, LOCAL_NOTES);
+    assert_eq!(held.password, "new password");
+    assert_eq!(held.foreground_color, "#BBBBBB");
+    hold(&mut local);
+    assert_eq!(local.root.entries[0], held);
+}
+
+/// A version with a time beats one without for what isn't compared.
+#[test]
+fn an_absent_edit_time_is_never_the_later() {
+    for (local_time, remote_time, expected) in [
+        (None, at(3), "#BBBBBB"),
+        (at(3), None, "#AAAAAA"),
+        (None, None, "#AAAAAA"),
+    ] {
+        let mut local = edited(2, LOCAL_NOTES, None);
+        local.foreground_color = "#AAAAAA".into();
+        local.times.last_modification_time = local_time;
+        let mut remote = edited(2, REMOTE_NOTES, None);
+        remote.foreground_color = "#BBBBBB".into();
+        remote.times.last_modification_time = remote_time;
+        let (resolved, _) = resolve(local, remote, ConflictSide::Local);
+        assert_eq!(resolved.foreground_color, expected);
     }
 }
 

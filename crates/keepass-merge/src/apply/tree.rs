@@ -24,7 +24,7 @@ use crate::tombstone::{
 
 use super::in_local;
 use super::resolution::apply_attachment_resolutions;
-use crate::field_access::copy_field;
+use crate::field_access::overlay_auto_resolutions;
 
 // ---------------------------------------------------------------------------
 // Group-tree LWW reconciliation
@@ -479,38 +479,6 @@ pub(super) fn add_remote_only_groups(local: &mut Vault, remote: &Vault) -> HashS
 pub(super) enum EntryWinner {
     Local,
     Remote,
-}
-
-/// Give `merged`, a clone of the `cloned` side, each field and the icon that
-/// the classifier settled for the other side: a change only that side made.
-/// The clone alone would silently lose them. Every path that builds an entry
-/// from one side's clone goes through here, a resolved conflict included.
-///
-/// [`copy_field`] both takes a value and clears a custom field the winning
-/// side no longer has. `custom_icons` pool reconciliation is the
-/// caller's responsibility.
-pub(super) fn overlay_auto_resolutions(
-    merged: &mut Entry,
-    cloned: Side,
-    local: &Entry,
-    remote: &Entry,
-    fields: &[(String, Side)],
-    icon: Option<Side>,
-) {
-    let entry_of = |side: Side| match side {
-        Side::Local => local,
-        Side::Remote => remote,
-    };
-    for (key, side) in fields {
-        if *side != cloned {
-            copy_field(merged, entry_of(*side), key);
-        }
-    }
-    if let Some(side) = icon
-        && side != cloned
-    {
-        merged.custom_icon_uuid = entry_of(side).custom_icon_uuid;
-    }
 }
 
 /// Build a merged entry by cloning the winning side and stitching
