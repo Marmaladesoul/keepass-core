@@ -68,7 +68,7 @@ pub(crate) const MAX_KDBX3_BINARY_POOL_BYTES: usize = 1024 * 1024 * 1024;
 /// 256 MiB leaves room for any real vault. It bounds the document's text;
 /// what the decoder builds around that text is held to
 /// [`MAX_STRUCTURE_BYTES`].
-pub(crate) const MAX_XML_BYTES: usize = 256 * 1024 * 1024;
+pub(crate) const MAX_XML_BYTES: usize = crate::crypto::compression::DEFAULT_LIMIT_BYTES;
 
 /// The most memory the items the decoder collects may take: every entry
 /// version, group, field, tag, attachment reference, unknown element and

@@ -39,6 +39,16 @@ pub enum XmlError {
         detail: String,
     },
 
+    /// The document's entries, groups and other items would take more
+    /// memory than the decoder allows them.
+    #[error(
+        "the document's entries, groups and other items take more than the maximum of {limit} bytes"
+    )]
+    StructureTooLarge {
+        /// The most they may take, in bytes.
+        limit: usize,
+    },
+
     /// A model value has no representation the decoder would read back,
     /// so the encoder refused to write it.
     #[error("cannot encode element {element}: {detail}")]
