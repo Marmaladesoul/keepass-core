@@ -64,7 +64,7 @@ use keepass_core::model::{Binary, Entry};
 
 use crate::conflict::{AttachmentDelta, AttachmentDeltaKind, FieldDelta, FieldDeltaKind};
 use crate::field_access::{STANDARD_FIELDS, copy_field, standard_value};
-use crate::hash::{ct_eq, entry_content_hash};
+use crate::hash::entry_content_hash;
 use crate::time::second_resolution;
 
 /// Which side an auto-resolved field should be applied from.
@@ -694,9 +694,7 @@ pub(crate) fn find_common_ancestor<'a>(
 ) -> Option<&'a Entry> {
     // Candidates per side in generation-RANK order: oldest history
     // snapshot = 0, …, current = highest (KDBX history is oldest-first
-    // on disk). Each side dereferences its own binary pool. Constant-
-    // time hash compare per the workspace rule (hashes aren't secret
-    // here, but the convention holds regardless).
+    // on disk). Each side dereferences its own binary pool.
     // Pair-selection key — MUST be symmetric under argument swap so two
     // peers running `classify` in opposite orders pick the same ancestor
     // (Finding #12). All three components are computed identically
@@ -719,21 +717,25 @@ pub(crate) fn find_common_ancestor<'a>(
     let remotes = rank_candidates(remote, remote_binaries);
 
     // Best content-matching pair by (min rank, max rank, matched content
-    // hash) — symmetric under argument swap (Finding #12).
-    let mut best: Option<(PairKey, &'a Entry)> = None;
-    for (l, lh, lrank) in &locals {
-        for (_, rh, rrank) in &remotes {
-            if !ct_eq(lh, rh) {
-                continue;
-            }
-            let key = ((*lrank).min(*rrank), (*lrank).max(*rrank), *lh);
-            if best.as_ref().is_none_or(|(k, _)| key > *k) {
-                best = Some((key, l));
-            }
-        }
-    }
-
-    let chosen = best.map(|(_, l)| l);
+    // hash) — symmetric under argument swap (Finding #12). Among the
+    // remotes matching one local, the highest-ranked has the greatest key,
+    // so an index holding just that one per hash finds the best pair
+    // without comparing every pair, which is quadratic in the histories'
+    // length. The hashes aren't secret here, so the lookup needn't be
+    // constant-time.
+    let latest_remote: HashMap<[u8; 32], usize> = remotes
+        .iter()
+        .map(|(_, hash, rank)| (*hash, *rank))
+        .collect();
+    let chosen = locals
+        .iter()
+        .filter_map(|(l, hash, lrank)| {
+            let rrank = latest_remote.get(hash)?;
+            let key: PairKey = ((*lrank).min(*rrank), (*lrank).max(*rrank), *hash);
+            Some((key, *l))
+        })
+        .max_by_key(|(key, _)| *key)
+        .map(|(_, l)| l);
     // `KEYS_DEBUG_LCA=1` diagnostics: dump every candidate pair-side and
     // the chosen ancestor. Same secret posture as keys-engine's
     // KEYS_DEBUG_ADOPTION — uuid + ranks + floored mtimes + attachment
@@ -1132,6 +1134,8 @@ fn icon_delta_if_differs(local: &Entry, peer: &Entry) -> Option<crate::conflict:
 
 #[cfg(test)]
 mod tests {
+    use std::time::{Duration, Instant};
+
     use super::{
         AttachmentChange, Classification, Granularity, Side, classify, entry_content_hash,
         find_common_ancestor, merge_entry,
@@ -1139,6 +1143,7 @@ mod tests {
     use crate::conflict::{AttachmentDeltaKind, FieldDeltaKind};
     use chrono::{TimeZone, Utc};
     use keepass_core::model::{CustomField, Entry, EntryId, Timestamps};
+    use proptest::prelude::*;
     use uuid::Uuid;
 
     fn entry() -> Entry {
@@ -1171,6 +1176,77 @@ mod tests {
 
         let lca = find_common_ancestor(&local, &remote, &[], &[]).expect("LCA");
         assert_eq!(lca.title, "v1");
+    }
+
+    /// [`find_common_ancestor`] by comparing every pair: the reference its
+    /// hash index must agree with.
+    fn ancestor_by_comparing_pairs<'a>(local: &'a Entry, remote: &Entry) -> Option<&'a Entry> {
+        let ranked = |e: &'_ Entry| -> Vec<[u8; 32]> {
+            let candidates = e.history.iter().chain(std::iter::once(e));
+            candidates.map(|c| entry_content_hash(c, &[])).collect()
+        };
+        let (locals, remotes) = (ranked(local), ranked(remote));
+        let mut best = None;
+        for (l, lh) in locals.iter().enumerate() {
+            for (r, rh) in remotes.iter().enumerate() {
+                let rank = (l.min(r), l.max(r), *lh);
+                // The first of the greatest: equal ranks don't replace it.
+                if lh == rh && best.is_none_or(|(found, _)| rank > found) {
+                    best = Some((rank, l));
+                }
+            }
+        }
+        best.map(|(_, l)| local.history.get(l).unwrap_or(local))
+    }
+
+    /// An entry whose history and current are drawn from few contents, so
+    /// versions repeat within a side and across the two.
+    fn any_lineage() -> impl Strategy<Value = Entry> {
+        (prop::collection::vec(0u8..8, 0..12), 0u8..8).prop_map(|(history, current)| {
+            let version = |content: u8| snapshot(&content.to_string(), at(2026, 1));
+            let mut e = version(current);
+            e.history = history.into_iter().map(version).collect();
+            e
+        })
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(512))]
+
+        #[test]
+        fn lca_index_picks_the_pair_that_comparing_every_pair_picks(
+            local in any_lineage(),
+            remote in any_lineage(),
+        ) {
+            // The same version, not just an equal one: the caller reads the
+            // ancestor's position and times too.
+            let position = |found: Option<&Entry>| found.map(std::ptr::from_ref);
+            prop_assert_eq!(
+                position(find_common_ancestor(&local, &remote, &[], &[])),
+                position(ancestor_by_comparing_pairs(&local, &remote))
+            );
+        }
+    }
+
+    /// The search stays linear in the histories' length: comparing every
+    /// pair takes minutes at this one.
+    #[test]
+    fn lca_of_long_histories_is_found_promptly() {
+        const VERSIONS: usize = 30_000;
+        const TIME_LIMIT: Duration = Duration::from_secs(60);
+        let lineage = |side: &str| {
+            let mut e = snapshot(side, at(2026, 2));
+            e.history = (0..VERSIONS)
+                .map(|i| snapshot(&format!("{side}{i}"), at(2026, 1)))
+                .collect();
+            e.history[0].title = "shared".into();
+            e
+        };
+        let (local, remote) = (lineage("l"), lineage("r"));
+        let start = Instant::now();
+        let lca = find_common_ancestor(&local, &remote, &[], &[]).expect("LCA");
+        assert_eq!(lca.title, "shared");
+        assert!(start.elapsed() < TIME_LIMIT, "took {:?}", start.elapsed());
     }
 
     /// Finding #12: the LCA must be the SAME regardless of which side is
