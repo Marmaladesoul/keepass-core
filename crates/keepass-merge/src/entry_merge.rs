@@ -41,6 +41,12 @@
 //! because no edit was made. Treating current entries as ancestor
 //! candidates recovers the real LCA in this case.
 //!
+//! A version deleted from one side's history counts too, by the tombstone
+//! the deletion left, as long as the other side still holds it: the side
+//! that deleted it did go through it. Without it the search would fall back
+//! to an older version, and against that one what the other side still has
+//! looks newly added.
+//!
 //! ## No-ancestor fallback
 //!
 //! When [`find_common_ancestor`] returns `None` (truncated histories
@@ -59,14 +65,16 @@
 //! hit the both-present branch → still conflict (unchanged). Attachments
 //! deliberately stay conflict-only on no-LCA (see `classify_attachments`).
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, HashSet};
 
+use chrono::{DateTime, Utc};
 use keepass_core::model::{Binary, Entry};
 
 use crate::conflict::{AttachmentDelta, AttachmentDeltaKind, FieldDelta, FieldDeltaKind};
 use crate::field_access::{STANDARD_FIELDS, overlay_auto_resolutions, standard_value};
 use crate::hash::entry_content_hash;
 use crate::time::second_resolution;
+use crate::tombstone::{TombstoneSet, VersionIdentity, parse_tombstones, tombstone_set};
 
 /// Which side an auto-resolved field should be applied from.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -212,16 +220,15 @@ impl std::fmt::Debug for AttachmentChange {
 /// `local_binaries` / `remote_binaries` are the binary pools from each
 /// side's enclosing [`keepass_core::model::Vault`] — used by the
 /// attachment classifier to dereference [`keepass_core::model::Attachment::ref_id`]
-/// values into payload SHA-256 hashes. The LCA is always taken from
-/// the local side (see [`find_common_ancestor`]); its attachment
-/// `ref_id` values therefore index into `local_binaries`.
+/// values into payload SHA-256 hashes.
 pub(crate) fn merge_entry(
     local: &Entry,
     remote: &Entry,
     local_binaries: &[Binary],
     remote_binaries: &[Binary],
 ) -> EntryMergeOutput {
-    let ancestor = find_common_ancestor(local, remote, local_binaries, remote_binaries);
+    let found = find_common_ancestor(local, remote, local_binaries, remote_binaries);
+    let ancestor = found.map(|f| f.entry);
     let merged_tags = classify_tags(local, remote, ancestor);
     let local_tag_set: std::collections::BTreeSet<&str> =
         local.tags.iter().map(String::as_str).collect();
@@ -323,7 +330,7 @@ pub(crate) fn merge_entry(
     classify_attachments(
         local,
         remote,
-        ancestor,
+        found,
         local_binaries,
         remote_binaries,
         &mut out,
@@ -456,17 +463,14 @@ impl AttachmentSnap {
 fn classify_attachments(
     local: &Entry,
     remote: &Entry,
-    ancestor: Option<&Entry>,
+    ancestor: Option<Ancestor<'_>>,
     local_binaries: &[Binary],
     remote_binaries: &[Binary],
     out: &mut EntryMergeOutput,
 ) {
     let local_map = attachment_map(local, local_binaries);
     let remote_map = attachment_map(remote, remote_binaries);
-    // The LCA is sourced from local-side history (see
-    // [`find_common_ancestor`]); its `ref_id`s therefore index into
-    // `local_binaries`.
-    let ancestor_map = ancestor.map(|a| attachment_map(a, local_binaries));
+    let ancestor_map = ancestor.map(|a| attachment_map(a.entry, a.binaries));
 
     let mut names: BTreeSet<&str> = BTreeSet::new();
     names.extend(local_map.keys().copied());
@@ -687,35 +691,38 @@ pub(crate) fn local_edited_after(
 /// false-positive conflict. Including `local.current` in the candidate
 /// pool lets us recognise (X, T0) as the genuine LCA, after which the
 /// per-field 3-way classifier auto-resolves every difference to remote.
+///
+/// **A deleted version still counts** ([`Versions::lineage`]). Deleting one from
+/// `<History>` leaves a tombstone with its identity, so a pair can be made
+/// of that and the version itself on the other side, which its content is
+/// then read from. Only the exact version matches, by time and content
+/// hash: an entry brought back to the same content later is a new version,
+/// and treating it as the deleted one would undo it.
+/// (Residue: a deleted version is placed among the kept ones by its second,
+/// so one that shares its second with others can rank a step out. And
+/// releases before this rule took over tombstones of versions the entry
+/// never went through while it was held in conflict; one of those can stand
+/// in as an ancestor until that conflict is resolved.)
 pub(crate) fn find_common_ancestor<'a>(
     local: &'a Entry,
     remote: &'a Entry,
-    local_binaries: &[Binary],
-    remote_binaries: &[Binary],
-) -> Option<&'a Entry> {
-    // Candidates per side in generation-RANK order: oldest history
-    // snapshot = 0, …, current = highest (KDBX history is oldest-first
-    // on disk). Each side dereferences its own binary pool.
+    local_binaries: &'a [Binary],
+    remote_binaries: &'a [Binary],
+) -> Option<Ancestor<'a>> {
     // Pair-selection key — MUST be symmetric under argument swap so two
     // peers running `classify` in opposite orders pick the same ancestor
-    // (Finding #12). All three components are computed identically
+    // (Finding #12). All components are computed identically
     // regardless of which side is `local`: the latest *shared* generation
     // (`min` rank, primary, per Finding #8), then how late it is on the
-    // other side (`max` rank), then the matched content hash as a stable
+    // other side (`max` rank), then a version both sides hold over one that
+    // was deleted, then the matched content hash as a stable
     // final tiebreak. (The old key's `local_mtime`/`local_rank` flipped on
     // swap — same-second matches then chose P one way, Q the other.)
-    type PairKey = (usize, usize, [u8; 32]);
-    type Candidate<'e> = (&'e Entry, [u8; 32], usize);
-    let rank_candidates = |e: &'a Entry, binaries: &[Binary]| -> Vec<Candidate<'a>> {
-        e.history
-            .iter()
-            .chain(std::iter::once(e))
-            .enumerate()
-            .map(|(rank, c)| (c, entry_content_hash(c, binaries), rank))
-            .collect()
+    type PairKey = (usize, usize, bool, [u8; 32]);
+    let pair_key = |l: usize, r: usize, both_held: bool, hash: [u8; 32]| -> PairKey {
+        (l.min(r), l.max(r), both_held, hash)
     };
-    let locals = rank_candidates(local, local_binaries);
-    let remotes = rank_candidates(remote, remote_binaries);
+    let (locals, remotes) = lineages((local, local_binaries), (remote, remote_binaries));
 
     // Best content-matching pair by (min rank, max rank, matched content
     // hash) — symmetric under argument swap (Finding #12). Among the
@@ -724,19 +731,39 @@ pub(crate) fn find_common_ancestor<'a>(
     // without comparing every pair, which is quadratic in the histories'
     // length. The hashes aren't secret here, so the lookup needn't be
     // constant-time.
-    let latest_remote: HashMap<[u8; 32], usize> = remotes
-        .iter()
-        .map(|(_, hash, rank)| (*hash, *rank))
-        .collect();
-    let chosen = locals
-        .iter()
-        .filter_map(|(l, hash, lrank)| {
-            let rrank = latest_remote.get(hash)?;
-            let key: PairKey = ((*lrank).min(*rrank), (*lrank).max(*rrank), *hash);
-            Some((key, *l))
-        })
+    let latest_remote: HashMap<[u8; 32], usize> =
+        remotes.held.iter().map(|v| (v.hash, v.rank)).collect();
+    let both_held = locals.held.iter().filter_map(|l| {
+        let rrank = latest_remote.get(&l.hash)?;
+        let ancestor = Ancestor {
+            entry: l.entry,
+            binaries: local_binaries,
+        };
+        Some((pair_key(l.rank, *rrank, true, l.hash), ancestor))
+    });
+    let deleted_from = |deleted: &HashMap<VersionIdentity, usize>,
+                        held: &[HeldVersion<'a>],
+                        binaries: &'a [Binary]| {
+        held.iter()
+            .filter_map(|v| {
+                let rank = deleted.get(&v.deleted_by_other?)?;
+                let ancestor = Ancestor {
+                    entry: v.entry,
+                    binaries,
+                };
+                Some((pair_key(*rank, v.rank, false, v.hash), ancestor))
+            })
+            .collect::<Vec<_>>()
+    };
+    let chosen = both_held
+        .chain(deleted_from(
+            &locals.deleted,
+            &remotes.held,
+            remote_binaries,
+        ))
+        .chain(deleted_from(&remotes.deleted, &locals.held, local_binaries))
         .max_by_key(|(key, _)| *key)
-        .map(|(_, l)| l);
+        .map(|(_, ancestor)| ancestor);
     // `KEYS_DEBUG_LCA=1` diagnostics: dump every candidate pair-side and
     // the chosen ancestor. Same secret posture as keys-engine's
     // KEYS_DEBUG_ADOPTION — uuid + ranks + floored mtimes + attachment
@@ -746,19 +773,20 @@ pub(crate) fn find_common_ancestor<'a>(
     // dump is what surfaced the auto-merge-keeps-adopter-mtime fact
     // that killed the (mtime, hash) compound-key fix candidate.
     if std::env::var_os("KEYS_DEBUG_LCA").is_some() {
-        let dump = |tag: &str, cs: &[Candidate<'_>]| {
-            for (c, h, r) in cs {
-                // Floored mtime computed here (debug-only) — it's no longer
-                // carried in Candidate since selection stopped using it.
-                let m = second_resolution(c.times.last_modification_time);
+        let dump = |tag: &str, lineage: &Lineage<'_>| {
+            let line = |m: Option<DateTime<Utc>>, h: [u8; 32], r: usize, atts: &str| {
                 eprintln!(
-                    "LCA-DEBUG   {tag} rank={r} mtime={m:?} hash={:02x}{:02x}{:02x}{:02x} atts={}",
-                    h[0],
-                    h[1],
-                    h[2],
-                    h[3],
-                    c.attachments.len()
+                    "LCA-DEBUG   {tag} rank={r} mtime={m:?} hash={:02x}{:02x}{:02x}{:02x} {atts}",
+                    h[0], h[1], h[2], h[3],
                 );
+            };
+            for v in &lineage.held {
+                let m = second_resolution(v.entry.times.last_modification_time);
+                let atts = format!("atts={}", v.entry.attachments.len());
+                line(m, v.hash, v.rank, &atts);
+            }
+            for ((m, h), rank) in &lineage.deleted {
+                line(*m, *h, *rank, "deleted");
             }
         };
         eprintln!("LCA-DEBUG entry={}", local.id.0);
@@ -767,13 +795,131 @@ pub(crate) fn find_common_ancestor<'a>(
         match &chosen {
             Some(c) => eprintln!(
                 "LCA-DEBUG chosen mtime={:?} atts={}",
-                c.times.last_modification_time,
-                c.attachments.len()
+                c.entry.times.last_modification_time,
+                c.entry.attachments.len()
             ),
             None => eprintln!("LCA-DEBUG chosen NONE"),
         }
     }
     chosen
+}
+
+/// The common ancestor [`find_common_ancestor`] found, and the binary pool
+/// its attachments' `ref_id`s index into: that of the side it was read from.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Ancestor<'a> {
+    pub(crate) entry: &'a Entry,
+    binaries: &'a [Binary],
+}
+
+/// A version an entry still holds: its current state or one in its history.
+struct HeldVersion<'a> {
+    entry: &'a Entry,
+    hash: [u8; 32],
+    rank: usize,
+    /// The tombstone the other side has for it, if it deleted it.
+    deleted_by_other: Option<VersionIdentity>,
+}
+
+/// The versions one side's entry went through, ranked oldest = 0, …,
+/// current = highest (KDBX history is oldest-first on disk).
+struct Lineage<'a> {
+    held: Vec<HeldVersion<'a>>,
+    /// The ranks of those deleted from its history that the other side
+    /// knows as well.
+    deleted: HashMap<VersionIdentity, usize>,
+}
+
+/// Both sides' [`Lineage`]s, each hashed against its own binary pool.
+///
+/// A deleted version takes the rank it had: before the first held version
+/// that is newer, and always before the current one. One the other side has
+/// never known can't be an ancestor, and is left out so that it doesn't
+/// shift this side's ranks against the other's.
+fn lineages<'a>(
+    (local, local_binaries): (&'a Entry, &[Binary]),
+    (remote, remote_binaries): (&'a Entry, &[Binary]),
+) -> (Lineage<'a>, Lineage<'a>) {
+    // A list that doesn't parse counts as empty, as it does when a merge is
+    // applied (see [`crate::apply_merge`]).
+    let tombstones =
+        |e: &Entry| tombstone_set(&parse_tombstones(&e.custom_data).unwrap_or_default());
+    let (local_deleted, remote_deleted) = (tombstones(local), tombstones(remote));
+    let local = Versions::of(local, local_binaries);
+    let remote = Versions::of(remote, remote_binaries);
+    (
+        local.lineage(&local_deleted, &remote, &remote_deleted),
+        remote.lineage(&remote_deleted, &local, &local_deleted),
+    )
+}
+
+/// The versions an entry holds, oldest first, each with its content hash,
+/// and the pool their attachments are in.
+struct Versions<'a, 'b> {
+    held: Vec<(&'a Entry, [u8; 32])>,
+    binaries: &'b [Binary],
+}
+
+impl<'a, 'b> Versions<'a, 'b> {
+    fn of(e: &'a Entry, binaries: &'b [Binary]) -> Self {
+        let held = e
+            .history
+            .iter()
+            .chain(std::iter::once(e))
+            .map(|v| (v, entry_content_hash(v, binaries)))
+            .collect();
+        Self { held, binaries }
+    }
+
+    /// The tombstones in `deleted` that name a version held here.
+    fn named_in(&self, deleted: &TombstoneSet) -> HashSet<VersionIdentity> {
+        self.held
+            .iter()
+            .filter_map(|(v, hash)| deleted.naming(v, *hash, self.binaries))
+            .collect()
+    }
+
+    /// This side's [`Lineage`], given the tombstones both sides hold.
+    fn lineage(
+        &self,
+        deleted: &TombstoneSet,
+        other: &Versions<'_, '_>,
+        deleted_by_other: &TombstoneSet,
+    ) -> Lineage<'a> {
+        let still_held = self.named_in(deleted);
+        let mut waiting: Vec<VersionIdentity> = other
+            .named_in(deleted)
+            .into_iter()
+            .chain(
+                deleted
+                    .iter()
+                    .filter(|gone| deleted_by_other.contains(gone)),
+            )
+            .filter(|gone| !still_held.contains(gone))
+            .collect();
+        waiting.sort_unstable();
+        waiting.dedup();
+        let mut waiting = waiting.into_iter().peekable();
+
+        let mut out = Lineage {
+            held: Vec::with_capacity(self.held.len()),
+            deleted: HashMap::new(),
+        };
+        let current = self.held.len() - 1;
+        for (position, (entry, hash)) in self.held.iter().enumerate() {
+            let second = second_resolution(entry.times.last_modification_time);
+            while let Some(gone) = waiting.next_if(|gone| position == current || gone.0 < second) {
+                out.deleted.insert(gone, position + out.deleted.len());
+            }
+            out.held.push(HeldVersion {
+                entry,
+                hash: *hash,
+                rank: position + out.deleted.len(),
+                deleted_by_other: deleted_by_other.naming(entry, *hash, self.binaries),
+            });
+        }
+        out
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1142,6 +1288,7 @@ mod tests {
         find_common_ancestor, merge_entry,
     };
     use crate::conflict::{AttachmentDeltaKind, FieldDeltaKind};
+    use crate::tombstone::{TombstoneReason, add_history_tombstone};
     use chrono::{TimeZone, Utc};
     use keepass_core::model::{CustomField, Entry, EntryId, Timestamps};
     use proptest::prelude::*;
@@ -1175,7 +1322,9 @@ mod tests {
         remote.title = "remote-current".into();
         remote.history = vec![snapshot("v1", at(2026, 1)), snapshot("v3", at(2026, 3))];
 
-        let lca = find_common_ancestor(&local, &remote, &[], &[]).expect("LCA");
+        let lca = find_common_ancestor(&local, &remote, &[], &[])
+            .expect("LCA")
+            .entry;
         assert_eq!(lca.title, "v1");
     }
 
@@ -1223,9 +1372,70 @@ mod tests {
             // ancestor's position and times too.
             let position = |found: Option<&Entry>| found.map(std::ptr::from_ref);
             prop_assert_eq!(
-                position(find_common_ancestor(&local, &remote, &[], &[])),
+                position(find_common_ancestor(&local, &remote, &[], &[]).map(|a| a.entry)),
                 position(ancestor_by_comparing_pairs(&local, &remote))
             );
+        }
+    }
+
+    /// Two copies that went through the same versions and then parted, each
+    /// by some edits of its own, and which of the first copy's old versions
+    /// it then deletes. Contents repeat, as an edit can put one back, but only
+    /// one copy's own edits do. If both came to the same content apart, the
+    /// search would pair those versions while they are held, though neither
+    /// tombstone names the other's.
+    fn any_fork() -> impl Strategy<Value = (Entry, Entry, Vec<bool>)> {
+        const SHARED: std::ops::Range<u8> = 0..6;
+        const FRESH: std::ops::Range<u8> = 6..12;
+        let edits = |contents, most| prop::collection::vec(contents, 0..=most);
+        let own = prop_oneof![
+            (edits(SHARED, 4), edits(FRESH, 4)),
+            (edits(FRESH, 4), edits(SHARED, 4)),
+        ];
+        (edits(SHARED, 6), SHARED, own).prop_flat_map(|(shared, fork, (ours, theirs))| {
+            let copy = |own: &[u8]| {
+                let contents = shared.iter().chain(std::iter::once(&fork)).chain(own);
+                let mut versions: Vec<Entry> = contents
+                    .zip(1..)
+                    .map(|(content, day)| snapshot(&content.to_string(), at(2026, day)))
+                    .collect();
+                let mut e = versions.pop().expect("the fork point at least");
+                e.history = versions;
+                e
+            };
+            let (local, remote) = (copy(&ours), copy(&theirs));
+            let deleted = prop::collection::vec(any::<bool>(), local.history.len());
+            (Just(local), Just(remote), deleted)
+        })
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(2048))]
+
+        /// Deleting old versions never moves the ancestor, whichever copy
+        /// asks, as long as the other copy still holds the one it was.
+        #[test]
+        fn lca_is_the_same_once_versions_are_deleted(
+            (local, remote, deleted) in any_fork(),
+        ) {
+            let mut scrubbed = local.clone();
+            for (version, _) in local.history.iter().zip(deleted).filter(|(_, gone)| *gone) {
+                add_history_tombstone(
+                    &mut scrubbed,
+                    version,
+                    &[],
+                    TombstoneReason::UserDelete,
+                    None,
+                    Utc.with_ymd_and_hms(2027, 1, 1, 0, 0, 0).unwrap(),
+                )
+                .unwrap();
+            }
+            let title = |a: &Entry, b: &Entry| {
+                find_common_ancestor(a, b, &[], &[]).map(|found| found.entry.title.clone())
+            };
+            let before = title(&local, &remote);
+            prop_assert_eq!(&title(&scrubbed, &remote), &before);
+            prop_assert_eq!(&title(&remote, &scrubbed), &before);
         }
     }
 
@@ -1245,7 +1455,9 @@ mod tests {
         };
         let (local, remote) = (lineage("l"), lineage("r"));
         let start = Instant::now();
-        let lca = find_common_ancestor(&local, &remote, &[], &[]).expect("LCA");
+        let lca = find_common_ancestor(&local, &remote, &[], &[])
+            .expect("LCA")
+            .entry;
         assert_eq!(lca.title, "shared");
         assert!(start.elapsed() < TIME_LIMIT, "took {:?}", start.elapsed());
     }
@@ -1271,8 +1483,12 @@ mod tests {
         let mut dev_b = snap_p.clone();
         dev_b.history = vec![snap_q.clone()]; // B: history Q, current P
 
-        let lca_ab = find_common_ancestor(&dev_a, &dev_b, &[], &[]).expect("LCA a,b");
-        let lca_ba = find_common_ancestor(&dev_b, &dev_a, &[], &[]).expect("LCA b,a");
+        let lca_ab = find_common_ancestor(&dev_a, &dev_b, &[], &[])
+            .expect("LCA a,b")
+            .entry;
+        let lca_ba = find_common_ancestor(&dev_b, &dev_a, &[], &[])
+            .expect("LCA b,a")
+            .entry;
         // Assert on the matched CONTENT HASH, not just the title: the hash
         // is the actual selection key, so equal hashes prove both orders
         // chose content-equal ancestors (the real Bug-D witness). Title
@@ -1313,7 +1529,9 @@ mod tests {
         local.notes = "Y".into();
         local.history = vec![gen0, gen1];
 
-        let lca = find_common_ancestor(&local, &remote, &[], &[]).expect("LCA");
+        let lca = find_common_ancestor(&local, &remote, &[], &[])
+            .expect("LCA")
+            .entry;
         assert_eq!(
             (lca.title.as_str(), lca.notes.as_str()),
             ("B", "X"),
@@ -1346,7 +1564,9 @@ mod tests {
         let mut remote = snapshot("new", at(2026, 2));
         remote.history = vec![gen0];
 
-        let lca = find_common_ancestor(&local, &remote, &[], &[]).expect("LCA");
+        let lca = find_common_ancestor(&local, &remote, &[], &[])
+            .expect("LCA")
+            .entry;
         assert_eq!(
             (lca.title.as_str(), lca.times.last_modification_time),
             ("new", at(2026, 2).last_modification_time),
@@ -1373,7 +1593,9 @@ mod tests {
         remote.title = "remote-current".into();
         remote.history = vec![snapshot("other", mtime.clone()), snapshot("shared", mtime)];
 
-        let lca = find_common_ancestor(&local, &remote, &[], &[]).expect("LCA");
+        let lca = find_common_ancestor(&local, &remote, &[], &[])
+            .expect("LCA")
+            .entry;
         assert_eq!(lca.title, "shared");
     }
 
@@ -1528,7 +1750,9 @@ mod tests {
         remote.times = at(2026, 2);
         remote.history = vec![pre_edit];
 
-        let lca = find_common_ancestor(&local, &remote, &[], &[]).expect("LCA via local.current");
+        let lca = find_common_ancestor(&local, &remote, &[], &[])
+            .expect("LCA via local.current")
+            .entry;
         assert_eq!(lca.title, "A");
 
         let out = merge_entry(&local, &remote, &[], &[]);
@@ -1558,7 +1782,9 @@ mod tests {
         remote.title = "A".into();
         remote.times = at(2026, 1);
 
-        let lca = find_common_ancestor(&local, &remote, &[], &[]).expect("LCA via remote.current");
+        let lca = find_common_ancestor(&local, &remote, &[], &[])
+            .expect("LCA via remote.current")
+            .entry;
         assert_eq!(lca.title, "A");
 
         let out = merge_entry(&local, &remote, &[], &[]);

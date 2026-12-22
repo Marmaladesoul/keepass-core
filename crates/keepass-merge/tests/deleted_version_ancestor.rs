@@ -189,6 +189,36 @@ fn an_attachment_added_back_by_a_slow_clock_stays() {
     }
 }
 
+/// Another app may save a copy without the attachments' `protected` flag, on
+/// either side of the deletion. It is still the version that was deleted.
+#[test]
+fn the_deleted_version_is_known_whatever_its_attachments_flags() {
+    let stale = edited(&first_version(), 2, with_scan);
+    let removed = edited(&stale, 3, |e| e.attachments.clear());
+    let version = removed.history[1].clone();
+    let pool = |protected| vec![Binary::new(b"scan".to_vec(), protected)];
+    for (deleted_as, held_as) in [(true, false), (false, true)] {
+        let mut deleted = removed.clone();
+        add_history_tombstone(
+            &mut deleted,
+            &version,
+            &pool(deleted_as),
+            TombstoneReason::UserDelete,
+            None,
+            at(28),
+        )
+        .unwrap();
+        let mut local = vault(&deleted);
+        let mut remote = vault(&stale);
+        remote.binaries = pool(held_as);
+        let outcome = merge(&local, &remote).unwrap();
+        apply_merge(&mut local, &remote, &outcome, &Resolution::default()).unwrap();
+        let merged = &local.root.entries[0];
+        assert_eq!(content(merged), content(&removed));
+        assert_eq!(merged.history.len(), 1, "the deleted version came back");
+    }
+}
+
 /// [`classify`] reads the ancestor's attachments from whichever side still
 /// holds the version, whose binary pool needn't be numbered like the other's.
 #[test]

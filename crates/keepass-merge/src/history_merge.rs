@@ -181,7 +181,7 @@ struct Record<'a> {
 /// the merge quadratic in the history's length. An index can't compare in
 /// constant time; it needn't, because a content hash isn't secret here
 /// (tombstones store it in the vault, and [`crate::tombstone::TombstoneSet`]
-/// is keyed by it too).
+/// looks it up too).
 #[derive(Debug, Default)]
 struct SecondGroup<'a> {
     records: Vec<Record<'a>>,
@@ -221,7 +221,7 @@ fn group_by_second<'a>(
     for (entry, pool, in_history) in history.chain(current) {
         let hash = entry_content_hash(entry, pool);
         let mtime = second_resolution(entry.times.last_modification_time);
-        let emit = in_history && !tombstones.contains(&(mtime, hash));
+        let emit = in_history && tombstones.naming(entry, hash, pool).is_none();
         by_second
             .entry(mtime)
             .or_default()
@@ -535,8 +535,8 @@ mod tests {
     fn tombstoned_record_is_filtered_even_when_only_one_side_has_it() {
         let a = snapshot("keep", at(2026, 1));
         let b = snapshot("drop", at(2026, 2));
-        let mut tombstones = TombstoneSet::default();
-        tombstones.insert((b.times.last_modification_time, entry_content_hash(&b, &[])));
+        let b_identity = (b.times.last_modification_time, entry_content_hash(&b, &[]));
+        let tombstones = TombstoneSet::from_iter([b_identity]);
         let out = merge(&[a], &[b], &[], &tombstones);
         let titles: Vec<&str> = out.iter().map(|e| e.title.as_str()).collect();
         assert_eq!(titles, ["keep"]);
@@ -605,8 +605,8 @@ mod tests {
     #[test]
     fn tombstoned_record_present_on_both_sides_is_still_filtered() {
         let s = snapshot("drop", at(2026, 1));
-        let mut tombstones = TombstoneSet::default();
-        tombstones.insert((s.times.last_modification_time, entry_content_hash(&s, &[])));
+        let s_identity = (s.times.last_modification_time, entry_content_hash(&s, &[]));
+        let tombstones = TombstoneSet::from_iter([s_identity]);
         let out = merge(
             std::slice::from_ref(&s),
             std::slice::from_ref(&s),

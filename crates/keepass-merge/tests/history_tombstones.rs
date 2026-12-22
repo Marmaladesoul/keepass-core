@@ -15,9 +15,10 @@ use keepass_core::model::{
     Attachment, Binary, CustomDataItem, Entry, EntryId, GroupId, Timestamps, Vault,
 };
 use keepass_merge::{
-    ATTACHMENT_TOMBSTONE_CUSTOM_DATA_KEY, HistoryTombstone, ParkConflictsConfig, Resolution,
-    TAG_STATE_CUSTOM_DATA_KEY, TOMBSTONE_CUSTOM_DATA_KEY, TombstoneReason, add_history_tombstone,
-    apply_merge, apply_merge_park_conflicts, merge, parse_tombstones, reconcile_history_tombstones,
+    ATTACHMENT_TOMBSTONE_CUSTOM_DATA_KEY, Classification, Granularity, HistoryTombstone,
+    ParkConflictsConfig, Resolution, TAG_STATE_CUSTOM_DATA_KEY, TOMBSTONE_CUSTOM_DATA_KEY,
+    TombstoneReason, add_history_tombstone, apply_merge, apply_merge_park_conflicts, classify,
+    merge, parse_tombstones, reconcile_history_tombstones,
 };
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
@@ -385,10 +386,8 @@ fn custom_data_key_is_the_documented_one() {
 }
 
 // ---------------------------------------------------------------------------
-// `reconcile_history_tombstones` — the per-entry peer-pull twin of the
-// disk-reconcile pre-pass. Drives the engine's `ingest_peer` history-deletion
-// propagation: an entry that differs only in its tombstone list is `InSync`
-// to the classifier, so this is what carries the deletion across.
+// `reconcile_history_tombstones` — carries a peer's history deletions to an
+// entry whose conflict with that peer is held.
 // ---------------------------------------------------------------------------
 
 #[test]
@@ -491,6 +490,47 @@ fn reconcile_unions_independent_deletions_symmetrically() {
     assert_eq!(history_titles(&b), ["a", "d"]);
     assert_eq!(parse_tombstones(&a.custom_data).unwrap().len(), 2);
     assert_eq!(parse_tombstones(&b.custom_data).unwrap().len(), 2);
+}
+
+/// The peer deleted a version this copy never held. Recording that would say
+/// this copy went through it, and against a third copy still on it, this
+/// one would seem to have changed its title back.
+#[test]
+fn reconcile_takes_no_tombstone_of_a_version_it_never_held() {
+    let base = entry_with_history(1, &[]);
+    let edited = |from: &Entry, day, title: &str, username: &str| {
+        let mut e = from.clone();
+        let mut old = from.clone();
+        old.history.clear();
+        old.custom_data.clear();
+        e.history.push(old);
+        e.title = title.into();
+        e.username = username.into();
+        e.times.last_modification_time = Some(ts(2026, 6, day));
+        e
+    };
+    let third = edited(&base, 1, "retitled", "");
+    let mut peer = edited(&third, 3, "retitled", "peer");
+    add_history_tombstone(
+        &mut peer,
+        &third,
+        &[],
+        TombstoneReason::UserDelete,
+        None,
+        ts(2026, 6, 4),
+    )
+    .unwrap();
+    // Both renamed the user, so the conflict with the peer is held.
+    let mut local = edited(&base, 2, &base.title, "local");
+
+    let changed = reconcile_history_tombstones(&mut local, &peer, &[]).unwrap();
+    assert!(!changed, "local holds nothing the peer deleted");
+    match classify(&local, &third, &[], &[], Granularity::Field) {
+        Classification::AutoMerged { merged, .. } => {
+            assert_eq!((&*merged.title, &*merged.username), ("retitled", "local"));
+        }
+        other => panic!("expected AutoMerged, got {other:?}"),
+    }
 }
 
 #[test]

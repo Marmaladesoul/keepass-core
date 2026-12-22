@@ -570,7 +570,9 @@ pub(super) fn build_merged_entry(
     // by `tombstone_set`).
     let snapshot_hash = entry_content_hash(&snapshot, local_binaries);
     let snapshot_mtime = second_resolution(snapshot.times.last_modification_time);
-    let snapshot_is_tombstoned = ts_set.contains(&(snapshot_mtime, snapshot_hash));
+    let snapshot_is_tombstoned = ts_set
+        .naming(&snapshot, snapshot_hash, local_binaries)
+        .is_some();
     let already_present = combined.iter().any(|h| {
         second_resolution(h.times.last_modification_time) == snapshot_mtime
             && entry_content_hash(h, local_binaries) == snapshot_hash
@@ -677,11 +679,8 @@ pub(super) fn union_history_tombstones_across_entries(
         // tombstoned on either side drop here. A content-hash mismatch
         // counts as "not in set".
         entry.history.retain(|h| {
-            let hash = crate::hash::entry_content_hash(h, local_binaries);
-            // Second-resolution mtime to match the (truncated) keys in
-            // `ts_set` — see `build_merged_entry` and `merge_histories`.
-            let mtime = crate::time::second_resolution(h.times.last_modification_time);
-            !ts_set.contains(&(mtime, hash))
+            let hash = entry_content_hash(h, local_binaries);
+            ts_set.naming(h, hash, local_binaries).is_none()
         });
         // Write unioned tombstones back so downstream bucket logic
         // and future syncs see the merged set on local, unless a list

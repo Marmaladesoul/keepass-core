@@ -79,6 +79,26 @@ const SECTION_TAGS: u8 = 0x04;
 /// and history) and `&remote.binaries` for remote-side entries; the
 /// LCA walker handles the per-side dispatch.
 pub(crate) fn entry_content_hash(entry: &Entry, binaries: &[Binary]) -> [u8; 32] {
+    content_hash(entry, binaries, |binary| binary.protected)
+}
+
+/// [`entry_content_hash`] as it would be if every attachment of the entry
+/// had `protected` for its flag. The flag says how a file stores the bytes,
+/// and another app may not keep it, so the same version can have been hashed
+/// with either; see [`crate::tombstone::TombstoneSet::naming`].
+pub(crate) fn entry_content_hash_with_attachments_protected(
+    entry: &Entry,
+    binaries: &[Binary],
+    protected: bool,
+) -> [u8; 32] {
+    content_hash(entry, binaries, |_| protected)
+}
+
+fn content_hash(
+    entry: &Entry,
+    binaries: &[Binary],
+    attachment_protected: impl Fn(&Binary) -> bool,
+) -> [u8; 32] {
     let mut hasher = Sha256::new();
 
     // Section 1: fields (standard + custom).
@@ -115,7 +135,7 @@ pub(crate) fn entry_content_hash(entry: &Entry, binaries: &[Binary]) -> [u8; 32]
         let mut bh = Sha256::new();
         bh.update(&bin.data);
         let sha: [u8; 32] = bh.finalize().into();
-        atts.push((att.name.as_str(), sha, bin.protected));
+        atts.push((att.name.as_str(), sha, attachment_protected(bin)));
     }
     atts.sort_by(|a, b| a.0.cmp(b.0));
     for (name, sha, protected) in atts {
