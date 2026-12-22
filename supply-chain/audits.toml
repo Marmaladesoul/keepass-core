@@ -73,6 +73,12 @@ criteria = "safe-to-deploy"
 delta = "0.11.0 -> 0.11.1"
 notes = "Published package diff reviewed by two independent reviewers; matches upstream RustCrypto/hashes at the release commit, trusted publishing. Backends refactored to safe target_feature fns with bounds-checked loads; round constants and IVs unchanged; runtime feature detection unchanged. No build script, I/O or new dependencies."
 
+[[audits.sha2]]
+who = "Marmalade Soul"
+criteria = "safe-to-deploy"
+delta = "0.11.1 -> 0.11.3"
+notes = "Published package diff reviewed by two independent reviewers; package matches upstream RustCrypto/hashes at tag sha2-v0.11.3 (9efc7ca), trusted publishing. Soft and RISC-V backends refactored with unchanged output; round constants and IVs recomputed and correct; the AVX2 SHA-512 backend is reworked and now also needs BMI1 and BMI2, which its runtime CPU detection checks. 0.11.3 also fixes the RISC-V and big-endian AArch64 backends (0.11.2 was yanked). No build script, I/O or new dependencies."
+
 [[audits.thiserror]]
 who = "Marmalade Soul"
 criteria = "safe-to-deploy"
