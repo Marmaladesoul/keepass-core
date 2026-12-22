@@ -8,6 +8,8 @@
 //!
 //! No unsafe; all primitives are RustCrypto crates.
 
+use std::fmt;
+
 use aes::Aes256;
 use aes::cipher::{Array, BlockCipherEncrypt, KeyInit};
 use argon2::{Algorithm, Argon2, Block, Params, Version as Argon2LibVersion};
@@ -35,8 +37,14 @@ use crate::secret::{CompositeKey, TransformedKey};
 /// parameters (e.g. memory below the 8 KiB minimum — already validated
 /// in [`KdfParams`], but still) or fails internally. Returns
 /// [`KdfError::ParamsOutOfRange`] for AES-KDF round counts of zero or
-/// above [`MAX_AES_KDF_ROUNDS`] — a hostile KDBX specifying
-/// `R = u64::MAX` would otherwise hang the unlock attempt forever.
+/// above [`MAX_AES_KDF_ROUNDS`], and [`KdfError::OutOfMemory`] if the
+/// allocator refuses Argon2's memory matrix.
+///
+/// None of these bounds what a derivation costs: parameters from a file
+/// can still ask for hours of work, or for more memory than the device
+/// has. Hold them to a [`KdfLimits`] first
+/// ([`Kdbx::<HeaderRead>::with_kdf_limits`](crate::kdbx::Kdbx::with_kdf_limits)
+/// does for an unlock).
 pub fn derive_transformed_key(
     composite: &CompositeKey,
     params: &KdfParams,
@@ -63,6 +71,113 @@ pub fn derive_transformed_key(
 }
 
 // ---------------------------------------------------------------------------
+// Limits
+// ---------------------------------------------------------------------------
+
+/// The most a caller is willing to spend deriving a key from parameters a
+/// file states.
+///
+/// A KDBX file's KDF parameters sit in its outer header, which can only be
+/// authenticated with the key they derive. So whoever writes a file
+/// chooses what opening it costs, and the parser accepts any parameters
+/// the KDF implementations can represent. Only the caller knows what its
+/// device and its user can afford: there is no default.
+///
+/// The two Argon2 limits multiply: a derivation at both takes
+/// `max_argon2_iterations` passes over `max_argon2_memory_bytes`. Choose
+/// them so that this, too, is affordable.
+///
+/// Deliberately not `#[non_exhaustive]`: a caller states every limit, and
+/// one added later should stop its build rather than go unset.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct KdfLimits {
+    /// The most memory Argon2 may ask for, in bytes.
+    pub max_argon2_memory_bytes: u64,
+    /// The most passes Argon2 may make over its memory.
+    pub max_argon2_iterations: u64,
+    /// The most rounds AES-KDF may run.
+    pub max_aes_kdf_rounds: u64,
+}
+
+impl KdfLimits {
+    /// Check `params` against these limits; one exactly at its limit
+    /// passes.
+    ///
+    /// # Errors
+    ///
+    /// [`KdfLimitExceeded`] for the first parameter over its limit.
+    pub fn check(&self, params: &KdfParams) -> Result<(), KdfLimitExceeded> {
+        let within = |cost, requested, limit| {
+            if requested <= limit {
+                Ok(())
+            } else {
+                Err(KdfLimitExceeded {
+                    cost,
+                    requested,
+                    limit,
+                })
+            }
+        };
+        match params {
+            KdfParams::AesKdf { rounds, .. } => {
+                within(KdfCost::AesKdfRounds, *rounds, self.max_aes_kdf_rounds)
+            }
+            KdfParams::Argon2 {
+                memory_bytes,
+                iterations,
+                ..
+            } => {
+                within(
+                    KdfCost::Argon2MemoryBytes,
+                    *memory_bytes,
+                    self.max_argon2_memory_bytes,
+                )?;
+                within(
+                    KdfCost::Argon2Iterations,
+                    *iterations,
+                    self.max_argon2_iterations,
+                )
+            }
+        }
+    }
+}
+
+/// A cost of deriving a key that [`KdfLimits`] limits.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum KdfCost {
+    /// Argon2's memory, in bytes.
+    Argon2MemoryBytes,
+    /// Argon2's passes over its memory.
+    Argon2Iterations,
+    /// AES-KDF's rounds.
+    AesKdfRounds,
+}
+
+impl fmt::Display for KdfCost {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Argon2MemoryBytes => "Argon2 memory bytes",
+            Self::Argon2Iterations => "Argon2 iterations",
+            Self::AesKdfRounds => "AES-KDF rounds",
+        })
+    }
+}
+
+/// A file's KDF parameters ask for more than the caller's [`KdfLimits`].
+#[derive(Debug, Clone, PartialEq, Eq, Error)]
+#[error("{cost}: {requested} requested, over the limit of {limit}")]
+#[non_exhaustive]
+pub struct KdfLimitExceeded {
+    /// Which cost is over its limit.
+    pub cost: KdfCost,
+    /// What the file asks for.
+    pub requested: u64,
+    /// The caller's limit.
+    pub limit: u64,
+}
+
+// ---------------------------------------------------------------------------
 // AES-KDF (KDBX3 default)
 // ---------------------------------------------------------------------------
 //
@@ -83,8 +198,7 @@ pub fn derive_transformed_key(
 /// user-chosen value and rules out that extreme, but it is not a cost
 /// limit: `u32::MAX` rounds still takes minutes on current hardware.
 /// Nor is there a floor beyond 1 round. A caller opening files it
-/// didn't write should judge the cost before unlocking; see the KDF
-/// parameter notes in `format::kdf_params`.
+/// didn't write should set a [`KdfLimits`].
 pub const MAX_AES_KDF_ROUNDS: u64 = u32::MAX as u64;
 
 fn aes_kdf(
@@ -164,7 +278,7 @@ fn argon2_kdf(
     // Supply the memory matrix ourselves so it is wiped on drop: the
     // crate's own allocation (`hash_password_into`) is freed unwiped, and
     // the matrix's final blocks are enough to recompute the output.
-    let mut memory = Zeroizing::new(vec![Block::default(); params.block_count()]);
+    let mut memory = argon2_memory(params.block_count())?;
     let argon2 = Argon2::new(alg, lib_version, params);
 
     let mut out = [0u8; 32];
@@ -178,6 +292,21 @@ fn argon2_kdf(
     }
 
     Ok(TransformedKey::from_raw_bytes(out))
+}
+
+/// Argon2's memory matrix, wiped on drop.
+///
+/// Reserved fallibly, because the size comes from the file: an allocation
+/// the allocator refuses is an error, not an abort. A system that
+/// overcommits memory can grant more than it has, so this is no substitute
+/// for [`KdfLimits`].
+fn argon2_memory(blocks: usize) -> Result<Zeroizing<Vec<Block>>, KdfError> {
+    let mut memory = Zeroizing::new(Vec::new());
+    memory
+        .try_reserve_exact(blocks)
+        .map_err(|_| KdfError::OutOfMemory)?;
+    memory.resize(blocks, Block::default());
+    Ok(memory)
 }
 
 // ---------------------------------------------------------------------------
@@ -198,6 +327,10 @@ pub enum KdfError {
     /// problem). The string is whatever argon2 produced.
     #[error("argon2: {0}")]
     Argon2(String),
+
+    /// The allocator refused the memory Argon2 was asked to use.
+    #[error("not enough memory for the Argon2 parameters")]
+    OutOfMemory,
 }
 
 // ---------------------------------------------------------------------------
@@ -314,6 +447,58 @@ mod tests {
             derive_transformed_key(&composite, &params).unwrap_err(),
             KdfError::ParamsOutOfRange(_)
         ));
+    }
+
+    #[test]
+    fn a_matrix_the_allocator_refuses_is_an_error() {
+        // More bytes than an allocation can have on any platform, so the
+        // refusal doesn't depend on how much memory the machine has.
+        assert!(matches!(
+            argon2_memory(usize::MAX),
+            Err(KdfError::OutOfMemory)
+        ));
+    }
+
+    #[test]
+    fn limits_accept_a_parameter_at_its_limit_and_refuse_one_past_it() {
+        let limits = KdfLimits {
+            max_argon2_memory_bytes: 64 * 1024,
+            max_argon2_iterations: 3,
+            max_aes_kdf_rounds: 1_000,
+        };
+        let argon2 = |memory_bytes, iterations| KdfParams::Argon2 {
+            variant: Argon2Variant::Argon2id,
+            salt: vec![0x42; 16],
+            iterations,
+            memory_bytes,
+            parallelism: 1,
+            version: Argon2Version::V13,
+        };
+        let aes = |rounds| KdfParams::AesKdf {
+            seed: [0x42; 32],
+            rounds,
+        };
+        assert_eq!(limits.check(&argon2(64 * 1024, 3)), Ok(()));
+        assert_eq!(limits.check(&aes(1_000)), Ok(()));
+        for (params, cost, requested, limit) in [
+            (
+                argon2(64 * 1024 + 1, 3),
+                KdfCost::Argon2MemoryBytes,
+                65_537,
+                65_536,
+            ),
+            (argon2(64 * 1024, 4), KdfCost::Argon2Iterations, 4, 3),
+            (aes(1_001), KdfCost::AesKdfRounds, 1_001, 1_000),
+        ] {
+            assert_eq!(
+                limits.check(&params),
+                Err(KdfLimitExceeded {
+                    cost,
+                    requested,
+                    limit,
+                })
+            );
+        }
     }
 
     #[test]

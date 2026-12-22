@@ -345,9 +345,9 @@ fn decode_argon2(
     // limit, not a cost limit: `u32::MAX` passes would still run far
     // longer than any unlock should, and the lower bound of 1 is
     // Argon2's own minimum, not a strength floor. A caller opening files
-    // it didn't write should judge the parameters' cost before
-    // unlocking (`Kdbx::<HeaderRead>::header` exposes them), and can
-    // raise weak ones with `Kdbx::rekey_with_kdf`; `rekey` keeps them.
+    // it didn't write should bound the cost with
+    // `Kdbx::<HeaderRead>::with_kdf_limits`, and can raise weak
+    // parameters with `Kdbx::rekey_with_kdf`; `rekey` keeps them.
     let iterations = dict.get_u64("I").ok_or(KdfParamsError::Missing("I"))?;
     if iterations == 0 {
         return Err(KdfParamsError::OutOfRange {

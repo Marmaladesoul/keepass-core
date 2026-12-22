@@ -15,6 +15,7 @@
 use chrono::{DateTime, Utc};
 use keepass_core::CompositeKey;
 use keepass_core::Error;
+use keepass_core::crypto::CryptoError;
 use keepass_core::kdbx::{Kdbx, Sealed};
 use keepass_core::model::FixedClock;
 use std::fs;
@@ -268,4 +269,42 @@ fn rekey_with_kdf_changes_kdbx3_rounds_and_refuses_argon2() {
         )
         .expect_err("a KDBX3 header can't carry Argon2 parameters");
     assert!(matches!(err, Error::Format(_)), "got {err:?}");
+}
+
+/// A re-key that fails mustn't leave new seeds beside the old key: the file
+/// saved next would open under neither the old key nor the new one.
+#[test]
+fn a_failed_rekey_leaves_a_handle_that_saves_under_the_old_key() {
+    let path = kdbx4_basic();
+    let old_key = CompositeKey::from_password(password_from_sidecar(&path).as_bytes());
+    let new_key = CompositeKey::from_password(b"a-new-master-key-XYZ");
+    let mut kdbx = open_unlocked(&path, &old_key);
+    let before = kdbx.outer_header().decode_kdf_params().unwrap();
+
+    let err = kdbx
+        .rekey_with_kdf(
+            &new_key,
+            &KdfParams::Argon2 {
+                variant: Argon2Variant::Argon2id,
+                salt: vec![0; 32],
+                iterations: 2,
+                // Valid in a header, but Argon2 needs 8 KiB for each lane.
+                memory_bytes: 8 * 1024,
+                parallelism: 4,
+                version: Argon2Version::V13,
+            },
+        )
+        .expect_err("Argon2 refuses the memory size");
+    assert!(
+        matches!(err, Error::Crypto(CryptoError::Kdf)),
+        "got {err:?}"
+    );
+
+    assert_eq!(kdbx.outer_header().decode_kdf_params().unwrap(), before);
+    Kdbx::<Sealed>::open_from_bytes(kdbx.save_to_bytes().unwrap())
+        .unwrap()
+        .read_header()
+        .unwrap()
+        .unlock(&old_key)
+        .expect("the old key must still open the file");
 }
