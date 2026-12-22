@@ -42,6 +42,40 @@ pub enum Error {
     /// the encoder re-encrypts), and from reveal-side accessors.
     #[error(transparent)]
     Protector(#[from] crate::protector::ProtectorError),
+
+    /// The vault is too large to save as a file this crate would read
+    /// back. See [`SaveTooLarge`].
+    #[error(transparent)]
+    SaveTooLarge(#[from] SaveTooLarge),
+}
+
+/// Which of the reader's limits a vault is over, so that saving it was
+/// refused.
+#[derive(thiserror::Error, Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum SaveTooLarge {
+    /// The payload before compression: the attachments and the XML, with
+    /// the few bytes that frame them. The excess is `size - limit`. In
+    /// KDBX3 an attachment takes a third more room here than its own size,
+    /// because the XML carries it as base64.
+    #[error("the vault holds {size} bytes of data, over the maximum of {limit}")]
+    Payload {
+        /// What the vault comes to, in bytes.
+        size: usize,
+        /// The most a file may hold, in bytes.
+        limit: usize,
+    },
+
+    /// The entries, entry versions, groups and other items, by the memory
+    /// they take when read back. Their total isn't given, because the
+    /// reader stops counting at the limit.
+    #[error(
+        "the vault's entries, groups and other items take more than the maximum of {limit} bytes"
+    )]
+    Structure {
+        /// The most they may take, in bytes.
+        limit: usize,
+    },
 }
 
 /// Route a KDBX4 header-verification failure to the variant that keeps
