@@ -1551,11 +1551,12 @@ fn is_meta_singleton_child(name: &str) -> bool {
 /// end tag.
 ///
 /// Characters XML doesn't allow (see [`is_kdbx_text_char`]) are left
-/// out as the subtree is captured, whether written raw, as a character
-/// reference, or as a reference that names no character, in text,
-/// attribute values, CDATA and comments alike; see [`legal_escaped`].
-/// So the encoder, which writes a capture back verbatim, never writes
-/// them. The file is never refused over one.
+/// out of text and attribute values as the subtree is captured, whether
+/// written raw, as a character reference, or as a reference that names
+/// no character; see [`legal_escaped`]. In CDATA and comments a space
+/// takes the place of each; see [`with_spaces_for_illegal_chars`]. So
+/// the encoder, which writes a capture back verbatim, never writes one
+/// in any of those. The file is never refused over one.
 fn capture_unknown_subtree<R: std::io::BufRead>(
     reader: &mut BudgetedReader<R>,
     start: BytesStart<'_>,
@@ -1613,12 +1614,12 @@ fn capture_unknown_subtree<R: std::io::BufRead>(
             Event::Empty(e) => write(&mut out, Event::Empty(legal_start(reader, e)?))?,
             Event::CData(t) => {
                 let text = t.decode().map_err(|e| XmlError::Malformed(e.to_string()))?;
-                let legal = without_illegal_chars(&text).into_owned();
+                let legal = with_spaces_for_illegal_chars(&text);
                 write(&mut out, Event::CData(BytesCData::new(legal)))?;
             }
             Event::Comment(t) => {
                 let text = t.decode().map_err(|e| XmlError::Malformed(e.to_string()))?;
-                let legal = without_illegal_chars(&text).into_owned();
+                let legal = with_spaces_for_illegal_chars(&text);
                 write(&mut out, Event::Comment(BytesText::from_escaped(legal)))?;
             }
             Event::Eof => {
@@ -1824,6 +1825,16 @@ fn without_illegal_chars(text: &str) -> Cow<'_, str> {
     } else {
         Cow::Owned(text.chars().filter(|&c| is_kdbx_text_char(c)).collect())
     }
+}
+
+/// `text` with a space in place of each character that isn't KDBX text
+/// ([`is_kdbx_text_char`]), for a CDATA section or comment. Leaving the
+/// character out instead could join what it kept apart into the `]]>` or
+/// `-->` that ends the section, turning the rest of it into elements.
+fn with_spaces_for_illegal_chars(text: &str) -> String {
+    text.chars()
+        .map(|c| if is_kdbx_text_char(c) { c } else { ' ' })
+        .collect()
 }
 
 /// Allowlist of `<Meta>` child tag names the decoder produces typed
@@ -4008,7 +4019,7 @@ mod tests {
     /// typed element once the field had a value, so the saved file held
     /// two of it and a last-wins reader saw the empty one.
     #[test]
-    fn captured_unknown_xml_leaves_out_characters_xml_does_not_allow() {
+    fn captured_unknown_xml_holds_no_character_xml_does_not_allow() {
         let xml = "<KeePassFile><Meta><Generator>G</Generator>\
             <Ext a=\"x\u{1}&#x2;y&#x263A;\">t\u{1}&#xB;&amp;&#xD83D;&#xDE00;&#xDE00;&#x110000;&#xD;\u{FFFF}u\
             <![CDATA[c\u{2}d]]><!--n\u{3}o--><In b=\"\u{4}\"/></Ext>\
@@ -4026,7 +4037,7 @@ mod tests {
         };
         assert_eq!(
             raw("Ext"),
-            "<Ext a=\"xy&#x263A;\">t&amp;&#x1F600;&#xD;u<![CDATA[cd]]><!--no--><In b=\"\"/></Ext>"
+            "<Ext a=\"xy&#x263A;\">t&amp;&#x1F600;&#xD;u<![CDATA[c d]]><!--n o--><In b=\"\"/></Ext>"
         );
         assert_eq!(raw("Flag"), "<Flag v=\"\"/>");
         let bytes = crate::xml::encoder::encode_vault(&once).expect("encode");
@@ -4039,6 +4050,49 @@ mod tests {
         );
         let twice = decode_vault(&bytes).expect("re-decode");
         assert_eq!(twice.meta.unknown_xml, once.meta.unknown_xml);
+    }
+
+    /// A forbidden character between the characters of `]]>` or `-->` can't
+    /// be left out and nothing put in its place: what follows would no
+    /// longer be inside the section or the comment once saved.
+    #[test]
+    fn a_cleaned_cdata_section_or_comment_still_ends_where_it_did() {
+        for held in [
+            "<![CDATA[a]\u{1}]>b<In/>c]]>",
+            "<![CDATA[a]]\u{1}>b<In/>c]]>",
+            "<![CDATA[a]\u{FFFE}\u{1}]>b<In/>c]]>",
+            "<!--a-\u{1}->b<In/>c-->",
+            "<!--a--\u{1}>b<In/>c-->",
+            "<!--a-\u{1}-->",
+            // Joined, these would read `<!-->` and `<!--->`, which open a
+            // comment rather than end one.
+            "<!--\u{1}>b<In/>c-->",
+            "<!--\u{FFFF}->b<In/>c-->",
+        ] {
+            let xml = format!(
+                "<KeePassFile><Meta><Generator>G</Generator><Ext>{held}</Ext></Meta>\
+                 <Root><Group><UUID>AAAAAAAAAAAAAAAAAAAAAA==</UUID><Name>R</Name></Group></Root></KeePassFile>"
+            );
+            let once = decode_vault(xml.as_bytes()).expect("the file opens");
+            let bytes = crate::xml::encoder::encode_vault(&once).expect("encode");
+            let mut reader = Reader::from_reader(bytes.as_slice());
+            let mut buf = Vec::new();
+            let mut inside = Vec::new();
+            loop {
+                match reader.read_event_into(&mut buf).expect("well-formed") {
+                    Event::Start(e) if e.name().as_ref() == b"Ext" => inside.push("start"),
+                    Event::End(e) if e.name().as_ref() == b"Ext" => break,
+                    Event::Eof => panic!("no end to <Ext>: {held:?}"),
+                    _ if inside.is_empty() => {}
+                    Event::CData(_) | Event::Comment(_) => inside.push("held"),
+                    _ => inside.push("escaped"),
+                }
+                buf.clear();
+            }
+            assert_eq!(inside, ["start", "held"], "{held:?}");
+            let twice = decode_vault(&bytes).expect("re-decode");
+            assert_eq!(twice.meta.unknown_xml, once.meta.unknown_xml, "{held:?}");
+        }
     }
 
     #[test]
