@@ -395,6 +395,7 @@ mod tests {
                 kind: crate::conflict::FieldDeltaKind::BothDiffer,
             }],
             attachment_deltas: vec![],
+            settled: Vec::new(),
             icon_delta: None,
         });
         outcome
@@ -435,6 +436,7 @@ mod tests {
             remote: entry_with_title(1, "R"),
             field_deltas: vec![],
             attachment_deltas: vec![],
+            settled: Vec::new(),
             icon_delta: Some(crate::conflict::IconDelta {
                 local_custom_icon_uuid: Some(Uuid::from_u128(0x0a)),
                 remote_custom_icon_uuid: Some(Uuid::from_u128(0x0b)),
@@ -462,6 +464,7 @@ mod tests {
                 kind: crate::conflict::FieldDeltaKind::BothDiffer,
             }],
             attachment_deltas: vec![],
+            settled: Vec::new(),
             icon_delta: None,
         };
         c.local

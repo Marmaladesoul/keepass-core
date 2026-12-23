@@ -13,6 +13,8 @@
 //! reserved by `#[non_exhaustive]`.
 
 use keepass_core::model::{Entry, EntryId, GroupId};
+
+use crate::resolution::ConflictSide;
 use uuid::Uuid;
 
 /// Per-field difference between the two sides of an [`EntryConflict`].
@@ -71,6 +73,44 @@ pub struct EntryConflict {
     /// have no custom icon, or the classifier auto-resolved (in which
     /// case the entry routes through the auto-merge buckets instead).
     pub icon_delta: Option<IconDelta>,
+    /// The parts that differ between `local` and `remote` but aren't
+    /// questions: one side changed each since the common ancestor and the
+    /// other didn't, so the merge keeps that side's change. Each names the
+    /// part and the side kept, never a value. With these and the deltas
+    /// above, a resolver can say what happens to every part: a field in
+    /// neither `field_deltas` nor here has the same value on both sides
+    /// (custom fields compare protection too), and the same goes for
+    /// attachments (by content) and the custom icon. Tags aren't listed:
+    /// they merge as a set, keeping both sides' additions and removals.
+    /// Empty when every difference is put to the caller (item granularity).
+    pub settled: Vec<SettledPart>,
+}
+
+/// A part of an [`EntryConflict`]'s entry that the merge settled without
+/// asking, by keeping the change one side made since the common ancestor.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum SettledPart {
+    /// A standard or custom field, by key. The kept change may be an edit,
+    /// an addition or a removal.
+    Field {
+        /// The field's key (`Title`, `Password`, a custom field's name).
+        key: String,
+        /// The side whose change is kept.
+        kept: ConflictSide,
+    },
+    /// An attachment, by name: added, removed or given new content.
+    Attachment {
+        /// The attachment's name.
+        name: String,
+        /// The side whose change is kept.
+        kept: ConflictSide,
+    },
+    /// The custom icon: set, changed or cleared.
+    Icon {
+        /// The side whose change is kept.
+        kept: ConflictSide,
+    },
 }
 
 /// Per-attachment difference between the two sides of an [`EntryConflict`].

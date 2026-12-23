@@ -196,6 +196,11 @@ fn route_both_present(
         || !merge_out.attachment_conflicts.is_empty()
         || merge_out.icon_conflict.is_some()
     {
+        let settled = crate::entry_merge::settled_parts(
+            &plan.field_auto_resolutions,
+            &plan.attachment_auto_resolutions,
+            plan.icon_auto_resolution,
+        );
         outcome.per_entry.insert(id, plan);
         outcome.entry_conflicts.push(EntryConflict {
             entry_id: id,
@@ -204,6 +209,7 @@ fn route_both_present(
             field_deltas: merge_out.conflicts,
             attachment_deltas: merge_out.attachment_conflicts,
             icon_delta: merge_out.icon_conflict,
+            settled,
         });
         return;
     }

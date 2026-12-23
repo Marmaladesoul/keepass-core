@@ -41,7 +41,7 @@ pub use crate::apply::{apply_merge, reconcile_timestamps};
 pub use crate::auto::{ParkConflictsConfig, ParkedConflictsReport, apply_merge_park_conflicts};
 pub use crate::conflict::{
     AttachmentDelta, AttachmentDeltaKind, EntryConflict, FieldDelta, FieldDeltaKind, GroupConflict,
-    IconDelta,
+    IconDelta, SettledPart,
 };
 pub use crate::conflict_resolution::{
     CONFLICT_RESOLUTION_CUSTOM_DATA_KEY, ConflictKind, ConflictResolution, ConflictResolutionError,
