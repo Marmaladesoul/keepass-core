@@ -39,6 +39,8 @@ use quick_xml::events::{BytesEnd, BytesStart, BytesText, Event};
 
 use super::reader::XmlError;
 use crate::crypto::InnerStreamCipher;
+use crate::crypto::compression::{DEFAULT_LIMIT_BYTES, compress};
+use crate::format::CompressionFlags;
 use crate::model::{
     AutoType, Binary, CustomDataItem, Entry, Group, KDBX_TIMESTAMP_MAX_UNIX_SECS,
     KDBX_TIMESTAMP_MIN_UNIX_SECS, MemoryProtection, Meta, UnknownElement, Vault, is_in_kdbx_range,
@@ -96,7 +98,7 @@ pub fn encode_vault_with_cipher(
     vault: &Vault,
     cipher: &mut InnerStreamCipher,
 ) -> Result<Vec<u8>, XmlError> {
-    encode_vault_inner(vault, cipher, /* embed_binaries_pool */ false, None)
+    encode_vault_inner(vault, cipher, None, None)
 }
 
 /// KDBX3-shaped encode: identical to [`encode_vault_with_cipher`] but
@@ -107,6 +109,9 @@ pub fn encode_vault_with_cipher(
 /// inside the XML's `<Binaries>` pool. KDBX4 deliberately leaves this
 /// element off — the bytes live in the inner-header binary pool there.
 ///
+/// The attachments are written uncompressed. A save writes them as its
+/// vault's compression setting says.
+///
 /// # Errors
 ///
 /// See [`encode_vault_with_cipher`].
@@ -114,7 +119,7 @@ pub fn encode_vault_kdbx3_with_cipher(
     vault: &Vault,
     cipher: &mut InnerStreamCipher,
 ) -> Result<Vec<u8>, XmlError> {
-    encode_vault_inner(vault, cipher, /* embed_binaries_pool */ true, None)
+    encode_vault_inner(vault, cipher, Some(CompressionFlags::None), None)
 }
 
 /// KDBX3-shaped encode that also embeds a fresh `<Meta><HeaderHash>`
@@ -123,9 +128,9 @@ pub fn encode_vault_kdbx3_with_cipher(
 /// check; classic readers verify it against the header bytes they
 /// just parsed.
 ///
-/// `header_hash_b64` must be the base64-encoded 32-byte digest. The
-/// caller (typically `do_save_v3`) computes it over the
-/// signature + TLV bytes before invoking this function.
+/// `header_hash_b64` must be the base64-encoded 32-byte digest,
+/// computed over the signature + TLV bytes. The attachments are written
+/// uncompressed, as in [`encode_vault_kdbx3_with_cipher`].
 ///
 /// KDBX4 moves header integrity to a binary `header_hash` slot
 /// outside the XML, so this entry point is KDBX3-only.
@@ -141,15 +146,17 @@ pub fn encode_vault_kdbx3_with_cipher_and_header_hash(
     encode_vault_inner(
         vault,
         cipher,
-        /* embed_binaries_pool */ true,
+        Some(CompressionFlags::None),
         Some(header_hash_b64),
     )
 }
 
-fn encode_vault_inner(
+/// `kdbx3_pool` is how the attachments are compressed in the
+/// `<Meta><Binaries>` pool KDBX3 keeps them in, or `None` to write no pool.
+pub(crate) fn encode_vault_inner(
     vault: &Vault,
     cipher: &mut InnerStreamCipher,
-    embed_binaries_pool: bool,
+    kdbx3_pool: Option<CompressionFlags>,
     header_hash_override: Option<&str>,
 ) -> Result<Vec<u8>, XmlError> {
     let mut writer = Writer::new(Cursor::new(Vec::new()));
@@ -161,11 +168,7 @@ fn encode_vault_inner(
         )))
         .map_err(xml_err)?;
     open(&mut writer, "KeePassFile")?;
-    let pool = if embed_binaries_pool {
-        Some(vault.binaries.as_slice())
-    } else {
-        None
-    };
+    let pool = kdbx3_pool.map(|compression| (vault.binaries.as_slice(), compression));
     write_meta(&mut writer, &vault.meta, pool, header_hash_override)?;
     open(&mut writer, "Root")?;
     write_group(&mut writer, &vault.root, cipher, super::MAX_GROUP_DEPTH)?;
@@ -184,7 +187,7 @@ fn encode_vault_inner(
 fn write_meta<W: std::io::Write>(
     w: &mut Writer<W>,
     meta: &Meta,
-    binaries_pool: Option<&[Binary]>,
+    binaries_pool: Option<(&[Binary], CompressionFlags)>,
     header_hash_override: Option<&str>,
 ) -> Result<(), XmlError> {
     open(w, "Meta")?;
@@ -250,12 +253,12 @@ fn write_meta<W: std::io::Write>(
     if !meta.custom_icons.is_empty() {
         write_custom_icons(w, &meta.custom_icons)?;
     }
-    if let Some(pool) = binaries_pool {
+    if let Some((pool, compression)) = binaries_pool {
         // Always emit `<Binaries>` on the KDBX3 path — even when the
         // pool is empty — so a freshly-created vault and a stripped
         // vault encode the same shape KeePassXC produces. Decoder
         // accepts both an absent and a present-but-empty element.
-        write_binaries_pool(w, pool)?;
+        write_binaries_pool(w, pool, compression)?;
     }
     if !meta.custom_data.is_empty() {
         write_custom_data(w, &meta.custom_data)?;
@@ -265,17 +268,18 @@ fn write_meta<W: std::io::Write>(
 }
 
 /// Emit the KDBX3 `<Binaries>` pool. Each entry becomes a
-/// `<Binary ID="N" Compressed="False">base64(data)</Binary>` element,
+/// `<Binary ID="N" Compressed="True|False">base64(data)</Binary>` element,
 /// indexed by its position in [`Vault::binaries`] (which is exactly
 /// the `Ref` value the decoder later resolves).
 ///
-/// Compression is left off on write — the decoder gzip-decompresses
-/// transparently on read but the model only stores the decompressed
-/// bytes, so re-emitting compressed would require a second gzip pass
-/// for no fidelity gain.
+/// Under [`CompressionFlags::Gzip`] each is gzipped, as KeePass writes
+/// them, so that a vault read with compressed attachments doesn't
+/// outgrow the payload limit when it is saved. One gzip can't shrink is
+/// written as it is.
 fn write_binaries_pool<W: std::io::Write>(
     w: &mut Writer<W>,
     pool: &[Binary],
+    compression: CompressionFlags,
 ) -> Result<(), XmlError> {
     // A pool entry's ID is its index, and the decoder refuses an ID
     // above the cap, so a longer pool would write a file that can't be
@@ -293,9 +297,11 @@ fn write_binaries_pool<W: std::io::Write>(
     open(w, "Binaries")?;
     for (idx, bin) in pool.iter().enumerate() {
         let id = idx.to_string();
+        let gzipped = gzip_if_smaller(&bin.data, compression)?;
         let mut start = BytesStart::new("Binary");
         start.push_attribute(("ID", id.as_str()));
-        start.push_attribute(("Compressed", "False"));
+        let compressed = if gzipped.is_some() { "True" } else { "False" };
+        start.push_attribute(("Compressed", compressed));
         if bin.data.is_empty() {
             // Self-closing `<Binary ID="N" Compressed="False"/>` mirrors
             // the empty-payload shape KeePassXC emits and the decoder
@@ -303,7 +309,7 @@ fn write_binaries_pool<W: std::io::Write>(
             w.write_event(Event::Empty(start)).map_err(xml_err)?;
         } else {
             w.write_event(Event::Start(start)).map_err(xml_err)?;
-            let encoded = BASE64.encode(&bin.data);
+            let encoded = BASE64.encode(gzipped.as_deref().unwrap_or(&bin.data));
             w.write_event(Event::Text(BytesText::new(&encoded)))
                 .map_err(xml_err)?;
             w.write_event(Event::End(BytesEnd::new("Binary")))
@@ -311,6 +317,24 @@ fn write_binaries_pool<W: std::io::Write>(
         }
     }
     close(w, "Binaries")
+}
+
+/// `data` gzipped, or `None` to write it as it is: `compression` is off, or
+/// gzip wouldn't shrink it, or the reader wouldn't inflate that much. Written
+/// as it is, that last one takes the payload over its limit, and the save is
+/// refused for its size.
+fn gzip_if_smaller(
+    data: &[u8],
+    compression: CompressionFlags,
+) -> Result<Option<Vec<u8>>, XmlError> {
+    if compression == CompressionFlags::None || data.len() > DEFAULT_LIMIT_BYTES {
+        return Ok(None);
+    }
+    let gzipped = compress(compression, data).map_err(|e| XmlError::Unencodable {
+        element: "Binary",
+        detail: format!("attachment failed to compress: {e}"),
+    })?;
+    Ok((gzipped.len() < data.len()).then_some(gzipped))
 }
 
 /// Emit `<CustomIcons>` with one `<Icon>` child per entry in the

@@ -58,9 +58,9 @@ use crate::model::{
 use crate::protector::{FieldProtector, ProtectorError, SessionKey, open_with_key, seal_with_key};
 use crate::secret::{CompositeKey, TransformedKey};
 use crate::xml::decoder::decode_vault_within;
+use crate::xml::encoder::encode_vault_inner;
 use crate::xml::{
-    MAX_STRUCTURE_BYTES, XmlError, encode_vault_kdbx3_with_cipher_and_header_hash,
-    encode_vault_with_cipher,
+    MAX_KDBX3_BINARY_POOL_BYTES, MAX_STRUCTURE_BYTES, XmlError, encode_vault_with_cipher,
 };
 use std::sync::Arc;
 use zeroize::ZeroizeOnDrop;
@@ -1652,9 +1652,7 @@ impl Kdbx<Unlocked> {
     /// stays in the file while any entry version refers to it.
     ///
     /// A vault can be too large to save without having grown since it was
-    /// read. Another writer may have stored it in less room, above all a
-    /// KDBX3 one with compressed attachments, which this crate writes
-    /// uncompressed.
+    /// read: another writer may have stored it in less room.
     ///
     /// # Round-trip guarantee
     ///
@@ -2567,6 +2565,20 @@ fn check_readable(
     }
 }
 
+/// Refuse to save KDBX3 attachments, of these sizes, that come to more than
+/// the reader takes in all. Compressed ones can fit the payload limit and
+/// still be over this one.
+fn check_kdbx3_pool(
+    attachments: impl Iterator<Item = usize>,
+    limit: usize,
+) -> Result<(), SaveTooLarge> {
+    let size = attachments.fold(0, usize::saturating_add);
+    if size > limit {
+        return Err(SaveTooLarge::Payload { size, limit });
+    }
+    Ok(())
+}
+
 /// Reject a KDBX4 unlock when the inner XML carries
 /// `<Meta><Binaries>`.
 ///
@@ -2793,6 +2805,11 @@ fn do_save_v3(
         )));
     };
 
+    check_kdbx3_pool(
+        vault.binaries.iter().map(|b| b.data.len()),
+        MAX_KDBX3_BINARY_POOL_BYTES,
+    )?;
+
     // --- Build outer header bytes (signature + TLVs) ---------------------
     // We compute these *before* the XML encode so the SHA-256 of the
     // header bytes can be threaded into `<Meta><HeaderHash>` per the
@@ -2817,8 +2834,12 @@ fn do_save_v3(
     // `vault.binaries`, so attachments survive the round-trip.
     let mut inner_cipher = InnerStreamCipher::new(inner_params.algorithm, &inner_params.key)
         .map_err(|_| CryptoError::Decrypt)?;
-    let xml_bytes =
-        encode_vault_kdbx3_with_cipher_and_header_hash(vault, &mut inner_cipher, &header_hash_b64)?;
+    let xml_bytes = encode_vault_inner(
+        vault,
+        &mut inner_cipher,
+        Some(header.compression),
+        Some(&header_hash_b64),
+    )?;
 
     // The XML is the whole of a KDBX3 payload.
     check_readable(&xml_bytes, &xml_bytes, inner_params, limits)?;
@@ -3130,6 +3151,82 @@ mod tests {
         }
     }
 
+    /// `len` bytes gzip can't shrink.
+    fn incompressible(len: usize) -> Vec<u8> {
+        let mut bytes = vec![0; len];
+        getrandom::fill(&mut bytes).unwrap();
+        bytes
+    }
+
+    fn attach(kdbx: &mut Kdbx<Unlocked>, name: &str, bytes: Vec<u8>) {
+        let entry = kdbx
+            .add_entry(kdbx.vault().root.id, NewEntry::new(name))
+            .unwrap();
+        kdbx.edit_entry(entry, HistoryPolicy::NoSnapshot, |e| {
+            e.attach(name, bytes, false);
+        })
+        .unwrap();
+    }
+
+    /// The KDBX3 fixture of [`unlocked_fixtures`], its payload stored as
+    /// `compression` says.
+    fn unlocked_kdbx3(compression: CompressionFlags) -> (Kdbx<Unlocked>, CompositeKey) {
+        let (mut kdbx, key) = unlocked_fixtures().pop().unwrap();
+        assert_eq!(kdbx.version, Version::V3);
+        kdbx.state.outer_header.compression = compression;
+        (kdbx, key)
+    }
+
+    /// An attachment another writer stored compressed fits when saved again.
+    #[test]
+    fn a_kdbx3_attachment_takes_its_compressed_size_in_a_compressed_vault() {
+        const LARGE: usize = 1_000_000;
+        let (mut kdbx, key) = unlocked_kdbx3(CompressionFlags::Gzip);
+        let limits = payload_limit(payload_size(&kdbx) + LARGE / 10);
+        attach(&mut kdbx, "text.txt", b"0123456789".repeat(LARGE / 10));
+
+        let saved = save_within(&kdbx, limits).unwrap();
+        let reread = read_within(&saved, &key, limits).unwrap();
+        assert_eq!(reread.root, kdbx.vault().root);
+        assert_eq!(reread.binaries, kdbx.vault().binaries);
+    }
+
+    /// Compressing never costs room: what gzip can't shrink is stored as it
+    /// is, as is everything in a vault that isn't compressed.
+    #[test]
+    fn a_kdbx3_attachment_is_stored_as_it_is_unless_compressing_saves_room() {
+        const LEN: usize = 3_000;
+        const IN_BASE64: usize = LEN / 3 * 4;
+        for (compression, bytes) in [
+            (CompressionFlags::Gzip, incompressible(LEN)),
+            (CompressionFlags::None, vec![0; LEN]),
+        ] {
+            let (mut kdbx, key) = unlocked_kdbx3(compression);
+            attach(&mut kdbx, "a", Vec::new());
+            let empty = payload_size(&kdbx);
+            let (mut kdbx, _) = unlocked_kdbx3(compression);
+            attach(&mut kdbx, "a", bytes);
+
+            let added = payload_size(&kdbx) - empty;
+            assert!(added >= IN_BASE64, "{compression:?}: {added}");
+            assert!(added < IN_BASE64 + 100, "{compression:?}: {added}");
+            let reread = read_within(&kdbx.save_to_bytes().unwrap(), &key, ReadLimits::STANDARD);
+            assert_eq!(reread.unwrap().binaries, kdbx.vault().binaries);
+        }
+    }
+
+    #[test]
+    fn kdbx3_attachments_are_saved_up_to_exactly_what_the_reader_takes_in_all() {
+        check_kdbx3_pool([4, 6].into_iter(), 10).unwrap();
+        assert_eq!(
+            check_kdbx3_pool([4, 7].into_iter(), 10),
+            Err(SaveTooLarge::Payload {
+                size: 11,
+                limit: 10
+            })
+        );
+    }
+
     #[test]
     fn a_payload_is_saved_up_to_exactly_the_size_the_reader_takes() {
         for (kdbx, key) in unlocked_fixtures() {
@@ -3187,7 +3284,7 @@ mod tests {
                 .unwrap();
             let limits = payload_limit(payload_size(&kdbx) + EXCESS);
             kdbx.edit_entry(entry, HistoryPolicy::NoSnapshot, |e| {
-                e.attach("large.bin", vec![0; 2 * EXCESS], false);
+                e.attach("large.bin", incompressible(2 * EXCESS), false);
             })
             .unwrap();
             kdbx.rekey(&new_key).unwrap();

@@ -57,7 +57,10 @@ pub enum SaveTooLarge {
     /// The payload before compression: the attachments and the XML, with
     /// the few bytes that frame them. The excess is `size - limit`. In
     /// KDBX3 an attachment takes a third more room here than its own size,
-    /// because the XML carries it as base64.
+    /// or than its compressed size in a compressed vault, because the XML
+    /// carries it as base64. KDBX3 attachments that come to more than a
+    /// file may hold in all, before any compression, are refused with their
+    /// own total and that limit.
     #[error("the vault holds {size} bytes of data, over the maximum of {limit}")]
     Payload {
         /// What the vault comes to, in bytes.
