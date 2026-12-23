@@ -534,6 +534,7 @@ mod tests {
                 kind: FieldDeltaKind::BothDiffer,
             }],
             attachment_deltas: Vec::new(),
+            settled: Vec::new(),
             icon_delta: None,
         }
     }
@@ -623,6 +624,7 @@ mod tests {
                 },
             ],
             attachment_deltas: Vec::new(),
+            settled: Vec::new(),
             icon_delta: None,
         };
         let mut outcome = MergeOutcome::default();

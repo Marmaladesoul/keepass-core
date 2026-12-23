@@ -85,6 +85,36 @@ pub(crate) enum Side {
     Remote,
 }
 
+impl From<Side> for crate::resolution::ConflictSide {
+    fn from(side: Side) -> Self {
+        match side {
+            Side::Local => Self::Local,
+            Side::Remote => Self::Remote,
+        }
+    }
+}
+
+/// The parts a merge settled without asking, as
+/// [`crate::EntryConflict::settled`] lists them: fields, then attachments,
+/// then the icon, each in the order the merge decided them.
+pub(crate) fn settled_parts(
+    fields: &[(String, Side)],
+    attachments: &[AttachmentAutoResolution],
+    icon: Option<Side>,
+) -> Vec<crate::conflict::SettledPart> {
+    use crate::conflict::SettledPart;
+    let fields = fields.iter().map(|(key, side)| SettledPart::Field {
+        key: key.clone(),
+        kept: (*side).into(),
+    });
+    let attachments = attachments.iter().map(|a| SettledPart::Attachment {
+        name: a.name.clone(),
+        kept: a.side.into(),
+    });
+    let icon = icon.map(|side| SettledPart::Icon { kept: side.into() });
+    fields.chain(attachments).chain(icon).collect()
+}
+
 /// Output of a single-entry 3-way merge.
 #[derive(Debug, Default)]
 pub(crate) struct EntryMergeOutput {
@@ -1116,6 +1146,15 @@ pub fn classify(
     };
 
     if is_conflict {
+        let settled = match granularity {
+            Granularity::Field => settled_parts(
+                &out.auto_resolutions,
+                &out.attachment_auto_resolutions,
+                out.icon_auto_resolution,
+            ),
+            // Every difference is put to the caller.
+            Granularity::Item => Vec::new(),
+        };
         let (field_deltas, attachment_deltas, icon_delta) = match granularity {
             // Field-level: surface only the facets that need user input
             // (same as the vault-level merge's `EntryConflict`).
@@ -1137,6 +1176,7 @@ pub fn classify(
                 field_deltas,
                 attachment_deltas,
                 icon_delta,
+                settled,
             }),
         };
     }
