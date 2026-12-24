@@ -3258,6 +3258,7 @@ mod tests {
             assert!(xml.contains(r#"<Binary ID="0" Compressed="True">"#));
             // Gzip can't shrink this one.
             assert!(xml.contains(r#"<Binary ID="1" Compressed="False">"#));
+            assert!(xml.contains(r#"<Binary ID="2" Compressed="False"/>"#));
             let saved = save_within(&kdbx, limits).unwrap();
             let reread = read_within(&saved, &key, limits).unwrap();
             assert_eq!(reread.root, kdbx.vault().root);
