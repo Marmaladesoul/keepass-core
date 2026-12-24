@@ -175,7 +175,24 @@ pub fn decode_vault_with_cipher(
     xml: &[u8],
     cipher: &mut InnerStreamCipher,
 ) -> Result<Vault, XmlError> {
-    decode_vault_within(xml, cipher, |_| Ok(()), super::MAX_STRUCTURE_BYTES)
+    decode_vault_within(xml, cipher, |_| Ok(()), DecodeLimits::STANDARD)
+}
+
+/// The most the decoder makes of a document, in bytes of memory. A KDBX file
+/// is read with [`Self::STANDARD`], and a save checks itself with the same.
+#[derive(Clone, Copy)]
+pub(crate) struct DecodeLimits {
+    /// The entries, groups and other items.
+    pub(crate) structure: usize,
+    /// The attachments in a KDBX3 pool, unpacked, all together.
+    pub(crate) kdbx3_pool: usize,
+}
+
+impl DecodeLimits {
+    pub(crate) const STANDARD: Self = Self {
+        structure: super::MAX_STRUCTURE_BYTES,
+        kdbx3_pool: super::MAX_KDBX3_BINARY_POOL_BYTES,
+    };
 }
 
 /// [`decode_vault_with_cipher`], running `check_meta` on each top-level
@@ -191,16 +208,15 @@ pub fn decode_vault_with_cipher(
 /// that put `<Root>` first, `check_meta` would run only after the
 /// protected values in `<Root>` had been decrypted.
 ///
-/// What it builds is held to `max_structure` bytes. A KDBX file is read with
-/// [`super::MAX_STRUCTURE_BYTES`], and a save checks itself with the same.
+/// What it builds is held to `limits`.
 pub(crate) fn decode_vault_within<E: From<XmlError>>(
     xml: &[u8],
     cipher: &mut InnerStreamCipher,
     mut check_meta: impl FnMut(&Meta) -> Result<(), E>,
-    max_structure: usize,
+    limits: DecodeLimits,
 ) -> Result<Vault, E> {
     check_xml_size(xml, super::MAX_XML_BYTES)?;
-    let mut reader = BudgetedReader::new(xml, max_structure);
+    let mut reader = BudgetedReader::new(xml, limits.structure);
 
     let mut meta = Meta::default();
     let mut root: Option<Group> = None;
@@ -225,7 +241,7 @@ pub(crate) fn decode_vault_within<E: From<XmlError>>(
                 //   KeePassFile/Root/Group → read_group
                 //   KeePassFile/Root/DeletedObjects → read_deleted_objects
                 if stack == ["KeePassFile", "Meta"] {
-                    meta = read_meta(&mut reader, &mut buf, &mut binaries)?;
+                    meta = read_meta(&mut reader, &mut buf, &mut binaries, limits.kdbx3_pool)?;
                     check_meta(&meta)?;
                     stack.pop();
                 } else if stack == ["KeePassFile", "Root", "Group"] && root.is_none() {
@@ -2011,6 +2027,7 @@ fn read_meta<R: std::io::BufRead>(
     reader: &mut BudgetedReader<R>,
     buf: &mut Vec<u8>,
     binaries: &mut Vec<Binary>,
+    max_binaries: usize,
 ) -> Result<Meta, XmlError> {
     let mut meta = Meta::default();
     // Custom data items whose key had characters replaced: see
@@ -2025,12 +2042,7 @@ fn read_meta<R: std::io::BufRead>(
                 let name = tag_name(&e)?;
                 if depth == 0 {
                     if name == "Binaries" {
-                        read_binaries_pool(
-                            reader,
-                            buf,
-                            binaries,
-                            super::MAX_KDBX3_BINARY_POOL_BYTES,
-                        )?;
+                        read_binaries_pool(reader, buf, binaries, max_binaries)?;
                         continue;
                     }
                     if name == "MemoryProtection" {
@@ -3077,16 +3089,16 @@ mod tests {
 </KeePassFile>"#;
         let mut cipher = InnerStreamCipher::None;
         let refuse = |meta: &Meta| Err(Outcome::Refused(meta.header_hash.clone()));
-        let err = decode_vault_within(xml, &mut cipher, refuse, super::super::MAX_STRUCTURE_BYTES)
-            .unwrap_err();
+        let err =
+            decode_vault_within(xml, &mut cipher, refuse, DecodeLimits::STANDARD).unwrap_err();
         assert_eq!(err, Outcome::Refused("Zm9vYmFy".to_owned()));
 
         // Control: with the check passing, the decoder does reach the
         // protected value and rejects it.
         let mut cipher = InnerStreamCipher::None;
         let accept = |_: &Meta| Ok::<(), Outcome>(());
-        let err = decode_vault_within(xml, &mut cipher, accept, super::super::MAX_STRUCTURE_BYTES)
-            .unwrap_err();
+        let err =
+            decode_vault_within(xml, &mut cipher, accept, DecodeLimits::STANDARD).unwrap_err();
         assert_eq!(err, Outcome::Xml);
     }
 
@@ -3232,7 +3244,11 @@ mod tests {
 
     fn decode_with_budget(xml: &str, max_structure: usize) -> Result<Vault, XmlError> {
         let mut cipher = InnerStreamCipher::None;
-        decode_vault_within(xml.as_bytes(), &mut cipher, |_| Ok(()), max_structure)
+        let limits = DecodeLimits {
+            structure: max_structure,
+            ..DecodeLimits::STANDARD
+        };
+        decode_vault_within(xml.as_bytes(), &mut cipher, |_| Ok(()), limits)
     }
 
     /// Every kind of item a document can repeat is charged at least its
