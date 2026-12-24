@@ -39,7 +39,7 @@ use quick_xml::events::{BytesEnd, BytesStart, BytesText, Event};
 
 use super::reader::XmlError;
 use crate::crypto::InnerStreamCipher;
-use crate::crypto::compression::{DEFAULT_LIMIT_BYTES, compress};
+use crate::crypto::compression::compress;
 use crate::format::CompressionFlags;
 use crate::model::{
     AutoType, Binary, CustomDataItem, Entry, Group, KDBX_TIMESTAMP_MAX_UNIX_SECS,
@@ -272,10 +272,8 @@ fn write_meta<W: std::io::Write>(
 /// indexed by its position in [`Vault::binaries`] (which is exactly
 /// the `Ref` value the decoder later resolves).
 ///
-/// Under [`CompressionFlags::Gzip`] each is gzipped, as KeePass writes
-/// them, so that a vault read with compressed attachments doesn't
-/// outgrow the payload limit when it is saved. One gzip can't shrink is
-/// written as it is.
+/// Under [`CompressionFlags::Gzip`] each is gzipped, but for one gzip
+/// can't shrink.
 fn write_binaries_pool<W: std::io::Write>(
     w: &mut Writer<W>,
     pool: &[Binary],
@@ -319,15 +317,13 @@ fn write_binaries_pool<W: std::io::Write>(
     close(w, "Binaries")
 }
 
-/// `data` gzipped, or `None` to write it as it is: `compression` is off, or
-/// gzip wouldn't shrink it, or the reader wouldn't inflate that much. Written
-/// as it is, that last one takes the payload over its limit, and the save is
-/// refused for its size.
+/// `data` gzipped, or `None` to write it as it is, because `compression` is
+/// off or gzip wouldn't shrink it.
 fn gzip_if_smaller(
     data: &[u8],
     compression: CompressionFlags,
 ) -> Result<Option<Vec<u8>>, XmlError> {
-    if compression == CompressionFlags::None || data.len() > DEFAULT_LIMIT_BYTES {
+    if compression == CompressionFlags::None {
         return Ok(None);
     }
     let gzipped = compress(compression, data).map_err(|e| XmlError::Unencodable {
