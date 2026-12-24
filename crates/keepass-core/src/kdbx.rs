@@ -2917,6 +2917,7 @@ fn do_save_v3(
 mod tests {
     use super::*;
     use crate::model::FixedClock;
+    use crate::xml::encode_vault_kdbx3_with_cipher_and_header_hash;
 
     #[test]
     fn kdbx3_xml_header_hash_accepts_absent_or_matching_and_refuses_the_rest() {
@@ -3230,6 +3231,16 @@ mod tests {
         String::from_utf8(xml.unwrap()).unwrap()
     }
 
+    /// The XML of `kdbx` from the public encoder, which never gzips an
+    /// attachment.
+    fn plain_kdbx3_xml(kdbx: &Kdbx<Unlocked>) -> String {
+        let params = kdbx.state.inner_stream.as_ref().unwrap();
+        let mut cipher = InnerStreamCipher::new(params.algorithm, &params.key).unwrap();
+        let xml =
+            encode_vault_kdbx3_with_cipher_and_header_hash(kdbx.vault(), &mut cipher, "").unwrap();
+        String::from_utf8(xml).unwrap()
+    }
+
     /// Attachments another writer stored compressed fit when saved again:
     /// whether they would be too large by themselves or only with the rest
     /// of the vault, the save takes no more than their compressed size.
@@ -3239,6 +3250,7 @@ mod tests {
             let (mut kdbx, key) = unlocked_kdbx3(CompressionFlags::Gzip);
             attach(&mut kdbx, "text.txt", vec![b'0'; len]);
             attach(&mut kdbx, "random.bin", incompressible(100));
+            attach(&mut kdbx, "empty.txt", Vec::new());
             let limits = payload_limit(payload_size(&kdbx));
             assert_eq!(len / 3 * 4 > limits.payload, len > 3_000);
 
@@ -3263,6 +3275,8 @@ mod tests {
             attach(&mut kdbx, "text.txt", vec![b'0'; 3_000]);
             let xml = kdbx3_xml(&kdbx, ReadLimits::STANDARD);
             assert!(xml.contains(r#"<Binary ID="0" Compressed="False">"#));
+            assert_eq!(xml, plain_kdbx3_xml(&kdbx));
+            assert_eq!(xml, kdbx3_xml(&kdbx, payload_limit(xml.len())));
 
             let one_under = payload_limit(xml.len() - 1);
             let gzipped = kdbx3_xml(&kdbx, one_under).contains(r#"Compressed="True""#);

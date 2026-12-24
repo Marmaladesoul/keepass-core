@@ -48,7 +48,7 @@ pub(crate) const MAX_KDBX3_BINARY_POOL_ID: u32 = 0xFFFF;
 /// compressed, and attachments that compress well (text, documents) can
 /// legitimately inflate to several times their compressed size, so a
 /// total of 256 MiB could refuse a real attachment-heavy vault.
-pub(crate) const MAX_KDBX3_BINARY_POOL_BYTES: usize = 1024 * 1024 * 1024;
+pub const MAX_KDBX3_BINARY_POOL_BYTES: usize = 1024 * 1024 * 1024;
 
 /// The longest inner XML document the decoder reads, not counting a
 /// KDBX3 attachment pool (`<Meta><Binaries>`, held to

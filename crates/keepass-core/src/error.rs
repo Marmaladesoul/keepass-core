@@ -61,14 +61,19 @@ pub enum SaveTooLarge {
     ///
     /// A compressed KDBX3 vault too large that way is measured with each
     /// attachment gzipped instead. Then there are two more limits, on what
-    /// the attachments unpack to: 256 MiB for one, 1 GiB for all of them.
-    /// Going over either gives that size and that limit, and a vault under
-    /// both can still be over the first.
-    #[error("the vault holds {size} bytes of data, over the maximum of {limit}")]
+    /// the attachments unpack to:
+    /// [`DEFAULT_LIMIT_BYTES`](crate::crypto::compression::DEFAULT_LIMIT_BYTES)
+    /// for one, [`MAX_KDBX3_BINARY_POOL_BYTES`](crate::xml::MAX_KDBX3_BINARY_POOL_BYTES)
+    /// for all of them. Going over either gives that size and that limit, and
+    /// a vault under both can still be over the first. The limit for one
+    /// attachment is the same number as the payload's, so the two can't be
+    /// told apart here, though only making that attachment smaller helps.
+    #[error("too much data to save: {size} bytes, over the maximum of {limit}")]
     Payload {
-        /// What the vault comes to, in bytes.
+        /// What the payload, the one attachment or all of them come to, in
+        /// bytes.
         size: usize,
-        /// The most a file may hold, in bytes.
+        /// The most that may come to, in bytes.
         limit: usize,
     },
 
