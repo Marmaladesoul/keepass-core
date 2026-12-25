@@ -790,7 +790,7 @@ impl Kdbx<Unlocked> {
     /// knobs) without reaching for the raw byte slice.
     ///
     /// The header is captured at unlock time and not refreshed by
-    /// mutations; a KDBX4 save freshens the `master_seed` and
+    /// mutations; a save (KDBX3 or KDBX4) freshens the `master_seed` and
     /// `encryption_iv` under the hood on the way out, but reuses the KDF
     /// parameters — the salt included — so the cached transformed key stays
     /// valid and the KDF is never re-run. Only a re-key changes the salt.
@@ -799,16 +799,20 @@ impl Kdbx<Unlocked> {
         &self.state.outer_header
     }
 
-    /// A stable check value for the key factors (password + keyfile) that
-    /// unlocked this file, computed from the transformed key cached at unlock
-    /// — so it costs an HMAC, not another KDF run.
+    /// A check value for the key factors (password + keyfile) that unlocked
+    /// this file, computed from the transformed key cached at unlock — so it
+    /// costs an HMAC, not another KDF run.
     ///
-    /// A caller that records this (alongside the KDF salt and settings it was
-    /// computed under) can later tell whether a candidate set of factors is
-    /// the one that last opened the vault, and refuse an older copy that opens
-    /// only under superseded factors. See
-    /// [`crate::crypto::key_factor_check_value`] for the construction and how
-    /// to test candidate factors whose salt differs.
+    /// It is stable across this library's own saves (which keep the KDF salt),
+    /// but another writer that rotates the KDF seed on save would yield a
+    /// different value for the same factors — so compare values re-derived
+    /// under a recorded salt, not raw. A caller that records this (alongside
+    /// the KDF salt and settings it was computed under) can later tell whether
+    /// a candidate set of factors is the one that last opened the vault, and
+    /// refuse an older copy that opens only under superseded factors. See
+    /// [`crate::crypto::key_factor_check_value`] for the construction, how to
+    /// test candidate factors whose salt differs, and why a stored check value
+    /// is password-verifier material to be protected like the vault file.
     #[must_use]
     pub fn key_factor_check_value(&self) -> [u8; 32] {
         crate::crypto::key_factor_check_value(&self.state.transformed_key)

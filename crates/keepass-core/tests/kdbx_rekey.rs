@@ -308,3 +308,61 @@ fn a_failed_rekey_leaves_a_handle_that_saves_under_the_old_key() {
         .unlock(&old_key)
         .expect("the old key must still open the file");
 }
+
+// --- key_factor_check_value --------------------------------------------
+// The method is what consumers call to pin "which factors last opened
+// this vault". These pin the properties they rely on: stable across a
+// save + reopen under the same factors, equal to the free function
+// re-derived under the file's recorded KDF params, and changed by a
+// re-key.
+use keepass_core::crypto::{derive_transformed_key, key_factor_check_value};
+
+#[test]
+fn key_factor_check_value_survives_save_reopen_and_changes_on_rekey() {
+    let path = kdbx4_basic();
+    let key = CompositeKey::from_password(password_from_sidecar(&path).as_bytes());
+
+    let kdbx = open_unlocked(&path, &key);
+    let cv0 = kdbx.key_factor_check_value();
+
+    // Stable across a save + reopen under the same factors (the common
+    // case: an ordinary save keeps the KDF salt).
+    let saved = kdbx.save_to_bytes().unwrap();
+    let reopened = Kdbx::<Sealed>::open_from_bytes(saved.clone())
+        .unwrap()
+        .read_header()
+        .unwrap()
+        .unlock(&key)
+        .unwrap();
+    assert_eq!(
+        reopened.key_factor_check_value(),
+        cv0,
+        "an ordinary save + reopen must not change the check value"
+    );
+
+    // The method equals the free function re-derived from the same
+    // factors under the file's recorded KDF params — the path a consumer
+    // uses to test a candidate whose file carries a different salt.
+    let tk = derive_transformed_key(&key, &kdf_of_bytes(&saved)).unwrap();
+    assert_eq!(
+        key_factor_check_value(&tk),
+        cv0,
+        "the method and the free function must agree for the same factors and params"
+    );
+
+    // A re-key to new factors changes the value.
+    let new_key = CompositeKey::from_password(b"factors-check-new-master-key");
+    let mut rekeyed = open_unlocked(&path, &key);
+    rekeyed.rekey(&new_key).unwrap();
+    let after = Kdbx::<Sealed>::open_from_bytes(rekeyed.save_to_bytes().unwrap())
+        .unwrap()
+        .read_header()
+        .unwrap()
+        .unlock(&new_key)
+        .unwrap();
+    assert_ne!(
+        after.key_factor_check_value(),
+        cv0,
+        "a re-key to new factors must change the check value"
+    );
+}

@@ -96,17 +96,19 @@ pub fn per_block_hmac_key(base: &HmacBaseKey, block_index: u64) -> Zeroizing<[u8
 
 /// A 32-byte value that lets a caller test *later* whether a set of key
 /// factors (password + keyfile, under a specific KDF salt and settings) is the
-/// one that produced `transformed_key` — without storing or revealing any key
-/// material.
+/// one that produced `transformed_key`, without revealing the transformed key
+/// or any key derived from it.
 ///
 /// It is `HMAC-SHA-256(key = transformed_key, msg = label)`. A bare
-/// `SHA-256(transformed_key)` would NOT do: the outer cipher key is
-/// `SHA-256(master_seed || transformed_key)` ([`derive_cipher_key`]) and the
-/// HMAC base key hashes the same input ([`derive_hmac_base_key`]), so a plain
-/// hash of the transformed key shares its construction with live
-/// key-derivation material. Keying an HMAC with the transformed key over a
-/// distinct, versioned label domain-separates the check value from every such
-/// derivation.
+/// `SHA-256(transformed_key)` would be poor hygiene: the file already hashes
+/// the transformed key to make the outer cipher key
+/// (`SHA-256(master_seed || transformed_key)`, [`derive_cipher_key`]) and the
+/// KDBX4 HMAC base key (a SHA-512 over `master_seed || transformed_key ||
+/// 0x01`, [`derive_hmac_base_key`]), so a plain hash of the transformed key
+/// sits uncomfortably close to live key-derivation material. Keying an HMAC
+/// with the transformed key over a distinct, versioned label domain-separates
+/// the check value from every such derivation, and keeps the transformed key
+/// in the HMAC key position (a PRF), not the message position.
 ///
 /// The transformed key is the KDF output over the composite key AND the file's
 /// KDF salt and settings, so the check value changes if the password, the
@@ -116,6 +118,21 @@ pub fn per_block_hmac_key(base: &HmacBaseKey, block_index: u64) -> Zeroizing<[u8
 /// ([`derive_transformed_key`](crate::crypto::derive_transformed_key)) and compare
 /// the check values — never the salts. Compare two check values in constant
 /// time (e.g. `subtle::ConstantTimeEq`).
+///
+/// # Security
+///
+/// The check value together with the KDF salt and settings it was computed
+/// under is a complete **offline password verifier**: anyone holding that
+/// tuple can test a candidate password (or keyfile) at one KDF run per guess,
+/// without the vault file. Against someone who already holds the KDBX file
+/// this adds nothing — the file is the same oracle at the same cost — but a
+/// caller that stores or transmits the tuple where the file does not reach
+/// (a plaintext record, sync metadata, a peer or server) hands that party an
+/// offline guessing oracle for a weak master password. So protect a stored
+/// check value as you would the vault file, and discard one whose factors have
+/// been superseded, lest it keep verifying an old password. (A keyfile-only or
+/// password-plus-keyfile vault is not meaningfully exposed: the unknown is
+/// 256-bit.)
 ///
 /// # Panics
 ///
@@ -180,6 +197,25 @@ mod tests {
         let tag = mac.finalize().into_bytes();
         let mut expected = [0u8; 32];
         expected.copy_from_slice(&tag);
+        assert_eq!(key_factor_check_value(&fixed_transformed()), expected);
+    }
+
+    #[test]
+    fn key_factor_check_value_pins_the_v1_label_and_construction() {
+        // A hard-coded known-answer vector, independent of the label constant,
+        // so that editing KEY_FACTOR_CHECK_LABEL (or the construction) can't
+        // slip through green: every persisted check value would silently stop
+        // matching, and a consumer would wrongly refuse the current vault as
+        // opening under superseded factors.
+        //
+        // HMAC-SHA-256(key = [0x77; 32], msg = "keepass-core:key-factor-check:v1")
+        // computed with an independent HMAC implementation:
+        //   f35f172f911ded7a7c623ead2ed7ff0e8ce76a676be8ebee8d93cf0413644ff0
+        let expected: [u8; 32] = [
+            0xf3, 0x5f, 0x17, 0x2f, 0x91, 0x1d, 0xed, 0x7a, 0x7c, 0x62, 0x3e, 0xad, 0x2e, 0xd7,
+            0xff, 0x0e, 0x8c, 0xe7, 0x6a, 0x67, 0x6b, 0xe8, 0xeb, 0xee, 0x8d, 0x93, 0xcf, 0x04,
+            0x13, 0x64, 0x4f, 0xf0,
+        ];
         assert_eq!(key_factor_check_value(&fixed_transformed()), expected);
     }
 
