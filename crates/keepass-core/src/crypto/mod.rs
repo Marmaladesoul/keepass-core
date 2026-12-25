@@ -21,7 +21,9 @@ pub use cipher::{
 pub use compression::{CompressionError, compress, decompress, decompress_with_limit};
 pub use inner_stream::{InnerStreamCipher, InnerStreamError};
 pub use kdf::{KdfCost, KdfError, KdfLimitExceeded, KdfLimits, derive_transformed_key};
-pub use master_keys::{derive_cipher_key, derive_hmac_base_key, per_block_hmac_key};
+pub use master_keys::{
+    derive_cipher_key, derive_hmac_base_key, key_factor_check_value, per_block_hmac_key,
+};
 
 /// Error type for cryptographic operations.
 #[derive(thiserror::Error, Debug)]

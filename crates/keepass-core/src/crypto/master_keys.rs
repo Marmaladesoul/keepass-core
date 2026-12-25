@@ -17,11 +17,19 @@
 //! domain-separation marker, ensuring the cipher key and HMAC key are not
 //! merely truncations of one another.
 
+// hmac 0.13: `new_from_slice` lives on `KeyInit`.
+use hmac::{Hmac, KeyInit, Mac};
 use sha2::{Digest, Sha256, Sha512};
 use zeroize::{Zeroize, Zeroizing};
 
 use crate::format::MasterSeed;
 use crate::secret::{CipherKey, HmacBaseKey, TransformedKey};
+
+type HmacSha256 = Hmac<Sha256>;
+
+/// Domain-separation label for [`key_factor_check_value`], versioned so a
+/// later change to the construction cannot be mistaken for this one.
+const KEY_FACTOR_CHECK_LABEL: &[u8] = b"keepass-core:key-factor-check:v1";
 
 /// Derive the 32-byte outer-cipher key.
 ///
@@ -86,6 +94,46 @@ pub fn per_block_hmac_key(base: &HmacBaseKey, block_index: u64) -> Zeroizing<[u8
     out
 }
 
+/// A 32-byte value that lets a caller test *later* whether a set of key
+/// factors (password + keyfile, under a specific KDF salt and settings) is the
+/// one that produced `transformed_key` — without storing or revealing any key
+/// material.
+///
+/// It is `HMAC-SHA-256(key = transformed_key, msg = label)`. A bare
+/// `SHA-256(transformed_key)` would NOT do: the outer cipher key is
+/// `SHA-256(master_seed || transformed_key)` ([`derive_cipher_key`]) and the
+/// HMAC base key hashes the same input ([`derive_hmac_base_key`]), so a plain
+/// hash of the transformed key shares its construction with live
+/// key-derivation material. Keying an HMAC with the transformed key over a
+/// distinct, versioned label domain-separates the check value from every such
+/// derivation.
+///
+/// The transformed key is the KDF output over the composite key AND the file's
+/// KDF salt and settings, so the check value changes if the password, the
+/// keyfile, or the KDF parameters change. To test candidate factors against a
+/// file whose salt differs from the one recorded, re-derive the transformed
+/// key under the recorded salt first
+/// ([`derive_transformed_key`](crate::crypto::derive_transformed_key)) and compare
+/// the check values — never the salts. Compare two check values in constant
+/// time (e.g. `subtle::ConstantTimeEq`).
+///
+/// # Panics
+///
+/// Does not panic under any input. The internal `new_from_slice` is
+/// `.expect()`ed because HMAC-SHA-256 accepts a key of any length, so a
+/// 32-byte transformed key never fails to initialise it.
+#[must_use]
+pub fn key_factor_check_value(transformed_key: &TransformedKey) -> [u8; 32] {
+    let mut mac = <HmacSha256 as KeyInit>::new_from_slice(transformed_key.as_bytes())
+        .expect("HMAC-SHA-256 accepts any key length, so a 32-byte key never fails");
+    mac.update(KEY_FACTOR_CHECK_LABEL);
+    let mut tag = mac.finalize().into_bytes();
+    let mut out = [0u8; 32];
+    out.copy_from_slice(&tag);
+    tag.zeroize();
+    out
+}
+
 // ---------------------------------------------------------------------------
 // Unit tests
 // ---------------------------------------------------------------------------
@@ -123,6 +171,43 @@ mod tests {
 
         let k = derive_cipher_key(&fixed_seed(), &fixed_transformed());
         assert_eq!(k.as_bytes(), &expected);
+    }
+
+    #[test]
+    fn key_factor_check_value_matches_reference_hmac() {
+        let mut mac = <HmacSha256 as KeyInit>::new_from_slice(&[0x77u8; 32]).unwrap();
+        mac.update(KEY_FACTOR_CHECK_LABEL);
+        let tag = mac.finalize().into_bytes();
+        let mut expected = [0u8; 32];
+        expected.copy_from_slice(&tag);
+        assert_eq!(key_factor_check_value(&fixed_transformed()), expected);
+    }
+
+    #[test]
+    fn key_factor_check_value_is_deterministic() {
+        assert_eq!(
+            key_factor_check_value(&fixed_transformed()),
+            key_factor_check_value(&fixed_transformed()),
+        );
+    }
+
+    #[test]
+    fn key_factor_check_value_differs_for_a_different_transformed_key() {
+        let other = TransformedKey::from_raw_bytes([0x78u8; 32]);
+        assert_ne!(
+            key_factor_check_value(&fixed_transformed()),
+            key_factor_check_value(&other),
+        );
+    }
+
+    #[test]
+    fn key_factor_check_value_is_neither_a_bare_hash_nor_the_cipher_key() {
+        let tk = fixed_transformed();
+        let check = key_factor_check_value(&tk);
+        // Not SHA-256(transformed_key): the construction the doc warns against.
+        assert_ne!(check, sha256(tk.as_bytes()));
+        // Not the outer cipher key derived from the same transformed key.
+        assert_ne!(&check, derive_cipher_key(&fixed_seed(), &tk).as_bytes());
     }
 
     #[test]

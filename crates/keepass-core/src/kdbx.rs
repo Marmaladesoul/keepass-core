@@ -119,10 +119,11 @@ pub struct Unlocked {
     /// Not swappable after unlock — mid-session clock changes would
     /// let timestamps travel backwards, which breaks history ordering.
     clock: Box<dyn Clock>,
-    /// Outer header as parsed at unlock time. `save_to_bytes` reuses
-    /// every field — same cipher, same master seed, same KDF params —
-    /// so `unlock → save → re-open → unlock` produces the same vault
-    /// without touching the KDF.
+    /// Outer header as parsed at unlock time. `save_to_bytes` reuses the
+    /// cipher and the KDF params (so it reuses this cached transformed key
+    /// and never re-runs the KDF), and freshens only the `master_seed` and
+    /// `encryption_iv` each save; `unlock → save → re-open → unlock` yields
+    /// the same vault, and the KDF salt stays put until a re-key.
     outer_header: OuterHeader,
     /// The inner-stream cipher's algorithm and key, retained so
     /// `save_to_bytes` can spin up a fresh [`InnerStreamCipher`] that
@@ -660,9 +661,10 @@ impl Kdbx<Unlocked> {
     /// is); `uuids` mints the root [`GroupId`]. Pass a
     /// [`crate::model::FixedClock`] + [`crate::model::SeededUuids`] to make
     /// `create → save` produce the same logical vault every run (the KDBX
-    /// *bytes* still differ — master seed / IV / KDF salt are fresh OS
-    /// randomness each save — but the entity ids and timestamps that drive
-    /// sync are pinned). The default [`Self::create_empty_v4`] uses
+    /// *bytes* still differ — the master seed, IV and KDF salt are minted
+    /// from fresh OS randomness at create, and a later save freshens the
+    /// master seed and IV again — but the entity ids and timestamps that
+    /// drive sync are pinned). The default [`Self::create_empty_v4`] uses
     /// [`SystemClock`] + [`RandomUuids`].
     ///
     /// Only the root id is drawn here; a caller that wants further
@@ -788,12 +790,28 @@ impl Kdbx<Unlocked> {
     /// knobs) without reaching for the raw byte slice.
     ///
     /// The header is captured at unlock time and not refreshed by
-    /// mutations; KDBX4 saves regenerate the relevant fields
-    /// (`master_seed`, `encryption_iv`, KDF-parameters salt) under
-    /// the hood on the way out.
+    /// mutations; a KDBX4 save freshens the `master_seed` and
+    /// `encryption_iv` under the hood on the way out, but reuses the KDF
+    /// parameters — the salt included — so the cached transformed key stays
+    /// valid and the KDF is never re-run. Only a re-key changes the salt.
     #[must_use]
     pub fn outer_header(&self) -> &OuterHeader {
         &self.state.outer_header
+    }
+
+    /// A stable check value for the key factors (password + keyfile) that
+    /// unlocked this file, computed from the transformed key cached at unlock
+    /// — so it costs an HMAC, not another KDF run.
+    ///
+    /// A caller that records this (alongside the KDF salt and settings it was
+    /// computed under) can later tell whether a candidate set of factors is
+    /// the one that last opened the vault, and refuse an older copy that opens
+    /// only under superseded factors. See
+    /// [`crate::crypto::key_factor_check_value`] for the construction and how
+    /// to test candidate factors whose salt differs.
+    #[must_use]
+    pub fn key_factor_check_value(&self) -> [u8; 32] {
+        crate::crypto::key_factor_check_value(&self.state.transformed_key)
     }
 
     /// The configured [`FieldProtector`], if any.
