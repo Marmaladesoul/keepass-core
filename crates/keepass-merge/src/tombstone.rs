@@ -108,7 +108,7 @@ impl HistoryTombstone {
 ///
 /// A kind this version doesn't know makes the list unreadable, not shorter:
 /// one rewritten without it would lose it from every copy.
-#[derive(Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(try_from = "StoredTombstones", into = "StoredTombstones")]
 pub(crate) struct TombstoneList(pub(crate) Vec<HistoryTombstone>);
 
@@ -119,13 +119,6 @@ struct StoredTombstones {
     removed: String,
     #[serde(skip_serializing_if = "String::is_empty")]
     trimmed: String,
-}
-
-// Serde's `into` converts a clone.
-impl Clone for TombstoneList {
-    fn clone(&self) -> Self {
-        Self(self.0.clone())
-    }
 }
 
 impl From<TombstoneList> for StoredTombstones {

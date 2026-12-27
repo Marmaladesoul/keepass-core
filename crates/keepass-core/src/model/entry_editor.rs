@@ -353,7 +353,7 @@ impl<'a> EntryEditor<'a> {
     ///
     /// Surfaced for callers that need to read or write extension
     /// keys — most notably the `keepass-merge` tombstone mechanism
-    /// (`keys.history_tombstones.v1`). Standard-field setters above
+    /// (`keys.history_tombstones.v2`). Standard-field setters above
     /// remain the right choice for everything the type system knows
     /// about; this accessor is for keys the library doesn't model
     /// directly.
