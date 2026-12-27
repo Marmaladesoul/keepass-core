@@ -65,7 +65,7 @@
 //! hit the both-present branch → still conflict (unchanged). Attachments
 //! deliberately stay conflict-only on no-LCA (see `classify_attachments`).
 
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap};
 
 use chrono::{DateTime, Utc};
 use keepass_core::model::{Binary, Entry};
@@ -728,11 +728,12 @@ pub(crate) fn local_edited_after(
 /// then read from. Only the exact version matches, by time and content
 /// hash: an entry brought back to the same content later is a new version,
 /// and treating it as the deleted one would undo it.
-/// (Residue: a deleted version is placed among the kept ones by its second,
-/// so one that shares its second with others can rank a step out. And
-/// releases before this rule took over tombstones of versions the entry
-/// never went through while it was held in conflict; one of those can stand
-/// in as an ancestor until that conflict is resolved.)
+///
+/// If nothing tells which of two such versions is the later, there is no
+/// ancestor, and a difference is asked about. (Residue: releases before this
+/// rule took over tombstones of versions the entry never went through while
+/// it was held in conflict; one of those can stand in as an ancestor until
+/// that conflict is resolved.)
 pub(crate) fn find_common_ancestor<'a>(
     local: &'a Entry,
     remote: &'a Entry,
@@ -785,15 +786,33 @@ pub(crate) fn find_common_ancestor<'a>(
             })
             .collect::<Vec<_>>()
     };
-    let chosen = both_held
+    let candidates: Vec<(PairKey, Ancestor<'a>)> = both_held
         .chain(deleted_from(
             &locals.deleted,
             &remotes.held,
             remote_binaries,
         ))
         .chain(deleted_from(&remotes.deleted, &locals.held, local_binaries))
+        .collect();
+    // Two that tie are in opposite orders on the two sides. That settles on
+    // their content if the orders are known: both sides hold both, or each
+    // is its side's current version, which replaced the other. Otherwise
+    // either could be the later, and the wrong one would put an old value
+    // back unasked.
+    let is_current = |a: &Ancestor<'_>| [local, remote].iter().any(|e| std::ptr::eq(*e, a.entry));
+    let order_is_unknown = |((min, max, both_held, hash), ancestor): &(PairKey, Ancestor<'a>)| {
+        !both_held
+            && candidates.iter().any(|(k, other)| {
+                (k.0, k.1) == (*min, *max)
+                    && k.3 != *hash
+                    && !(is_current(ancestor) && is_current(other))
+            })
+    };
+    let chosen = candidates
+        .iter()
         .max_by_key(|(key, _)| *key)
-        .map(|(_, ancestor)| ancestor);
+        .filter(|latest| !order_is_unknown(latest))
+        .map(|(_, ancestor)| *ancestor);
     // `KEYS_DEBUG_LCA=1` diagnostics: dump every candidate pair-side and
     // the chosen ancestor. Same secret posture as keys-engine's
     // KEYS_DEBUG_ADOPTION — uuid + ranks + floored mtimes + attachment
@@ -863,7 +882,9 @@ struct Lineage<'a> {
 /// Both sides' [`Lineage`]s, each hashed against its own binary pool.
 ///
 /// A deleted version takes the rank it had: before the first held version
-/// that is newer, and always before the current one. One the other side has
+/// that is newer, and always before the current one. A tombstone doesn't say
+/// where in its second the version came, so among those of one second it goes
+/// by the other side's history, and before any that side doesn't hold. One the other side has
 /// never known can't be an ancestor, and is left out so that it doesn't
 /// shift this side's ranks against the other's.
 fn lineages<'a>(
@@ -901,11 +922,15 @@ impl<'a, 'b> Versions<'a, 'b> {
         Self { held, binaries }
     }
 
-    /// The tombstones in `deleted` that name a version held here.
-    fn named_in(&self, deleted: &TombstoneSet) -> HashSet<VersionIdentity> {
+    /// The tombstones in `deleted` that name a version held here, each with
+    /// that version's place in the history.
+    fn named_in(&self, deleted: &TombstoneSet) -> HashMap<VersionIdentity, usize> {
         self.held
             .iter()
-            .filter_map(|(v, hash)| deleted.naming(v, *hash, self.binaries))
+            .enumerate()
+            .filter_map(|(place, (v, hash))| {
+                Some((deleted.naming(v, *hash, self.binaries)?, place))
+            })
             .collect()
     }
 
@@ -917,18 +942,28 @@ impl<'a, 'b> Versions<'a, 'b> {
         deleted_by_other: &TombstoneSet,
     ) -> Lineage<'a> {
         let still_held = self.named_in(deleted);
-        let mut waiting: Vec<VersionIdentity> = other
-            .named_in(deleted)
-            .into_iter()
+        let held_by_other = other.named_in(deleted);
+        let mut waiting: Vec<VersionIdentity> = held_by_other
+            .keys()
+            .copied()
             .chain(
                 deleted
                     .iter()
                     .filter(|gone| deleted_by_other.contains(gone)),
             )
-            .filter(|gone| !still_held.contains(gone))
+            .filter(|gone| !still_held.contains_key(gone))
             .collect();
-        waiting.sort_unstable();
+        waiting.sort_unstable_by_key(|gone| (gone.0, held_by_other.get(gone), gone.1));
         waiting.dedup();
+        let places_in_other: HashMap<([u8; 32], Option<DateTime<Utc>>), usize> = other
+            .held
+            .iter()
+            .enumerate()
+            .map(|(place, (v, hash))| {
+                let second = second_resolution(v.times.last_modification_time);
+                ((*hash, second), place)
+            })
+            .collect();
         let mut waiting = waiting.into_iter().peekable();
 
         let mut out = Lineage {
@@ -938,7 +973,13 @@ impl<'a, 'b> Versions<'a, 'b> {
         let current = self.held.len() - 1;
         for (position, (entry, hash)) in self.held.iter().enumerate() {
             let second = second_resolution(entry.times.last_modification_time);
-            while let Some(gone) = waiting.next_if(|gone| position == current || gone.0 < second) {
+            let others_place = places_in_other.get(&(*hash, second));
+            let is_older = |gone: &VersionIdentity| {
+                gone.0 < second
+                    || (gone.0 == second
+                        && others_place.is_none_or(|p| held_by_other.get(gone) < Some(p)))
+            };
+            while let Some(gone) = waiting.next_if(|gone| position == current || is_older(gone)) {
                 out.deleted.insert(gone, position + out.deleted.len());
             }
             out.held.push(HeldVersion {

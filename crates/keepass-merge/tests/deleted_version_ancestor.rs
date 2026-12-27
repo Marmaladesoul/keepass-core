@@ -247,3 +247,98 @@ fn the_ancestor_is_read_from_the_side_that_holds_it() {
         other => panic!("expected AutoMerged, got {other:?}"),
     }
 }
+
+/// Entries with versions made in one second, whose fingerprints fall in
+/// either order from one to the next.
+const SAME_SECOND_TRIES: u32 = 8;
+
+#[test]
+fn trimmed_versions_of_one_second_keep_the_order_they_were_made_in() {
+    for try_no in 0..SAME_SECOND_TRIES {
+        // The scan was added in the second the entry was made, and the stale
+        // copy stops there. The other removed it, then trimmed both versions.
+        let mut first = first_version();
+        first.notes = format!("try {try_no}");
+        let stale = edited(&first, 1, with_scan);
+        let current = edited(&stale, 3, |e| e.attachments.clear());
+        let trimmed = without_version(current, 1, TombstoneKind::Trimmed);
+        let trimmed = without_version(trimmed, 0, TombstoneKind::Trimmed);
+        assert_eq!(content(&merged(&trimmed, &stale)), content(&trimmed));
+        assert_eq!(content(&merged(&stale, &trimmed)), content(&trimmed));
+    }
+}
+
+#[test]
+fn a_version_still_held_is_later_than_those_trimmed_from_its_second() {
+    for try_no in 0..SAME_SECOND_TRIES {
+        // Three passwords in one second. The stale copy is on the third,
+        // which the other still holds; it went back to the second, whose
+        // version it no longer has.
+        let mut first = first_version();
+        first.notes = format!("try {try_no}");
+        let second = edited(&first, 1, |e| e.password = "two".into());
+        let stale = edited(&second, 1, |e| e.password = "three".into());
+        let current = edited(&stale, 3, |e| e.password = "two".into());
+        for kind in [TombstoneKind::Trimmed, TombstoneKind::Removed] {
+            let gone = without_version(current.clone(), 1, kind);
+            let gone = without_version(gone, 0, kind);
+            assert_eq!(content(&merged(&gone, &stale)), content(&gone));
+            assert_eq!(content(&merged(&stale, &gone)), content(&gone));
+        }
+    }
+}
+
+#[test]
+fn versions_of_one_second_that_nothing_puts_in_order_are_asked_about() {
+    for try_no in 0..SAME_SECOND_TRIES {
+        // Each side holds only the version of that second the other deleted,
+        // so no history says which of the two came first.
+        let mut first = first_version();
+        first.notes = format!("try {try_no}");
+        let second = edited(&first, 1, |e| e.password = "two".into());
+        let ours = without_version(
+            edited(&second, 3, |e| e.password = "three".into()),
+            0,
+            TombstoneKind::Removed,
+        );
+        let mut theirs = without_version(second, 0, TombstoneKind::Trimmed);
+        theirs.password = "one".into();
+        let mut deleted = theirs.clone();
+        deleted.password = "two".into();
+        add_history_tombstone(
+            &mut theirs,
+            &deleted,
+            &pool(),
+            TombstoneKind::Removed,
+            at(28),
+        )
+        .unwrap();
+        for (local, remote) in [(&ours, &theirs), (&theirs, &ours)] {
+            let outcome = merge(&vault(local), &vault(remote)).unwrap();
+            assert_eq!(outcome.entry_conflicts.len(), 1, "try {try_no}");
+        }
+    }
+}
+
+#[test]
+fn current_versions_that_replaced_each_other_settle_on_one() {
+    for try_no in 0..SAME_SECOND_TRIES {
+        // Each side resolved one clash its own way and deleted the version
+        // it turned down, which is the other's current one.
+        let mut first = first_version();
+        first.notes = format!("try {try_no}");
+        let ours = edited(&first, 1, |e| e.password = "ours".into());
+        let theirs = edited(&first, 1, |e| e.password = "theirs".into());
+        let having_deleted = |entry: &Entry, other: &Entry| {
+            let mut entry = entry.clone();
+            add_history_tombstone(&mut entry, other, &pool(), TombstoneKind::Removed, at(28))
+                .unwrap();
+            entry
+        };
+        let (a, b) = (
+            having_deleted(&ours, &theirs),
+            having_deleted(&theirs, &ours),
+        );
+        assert_eq!(content(&merged(&a, &b)), content(&merged(&b, &a)));
+    }
+}
