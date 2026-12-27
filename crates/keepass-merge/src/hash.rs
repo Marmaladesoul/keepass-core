@@ -12,8 +12,8 @@
 //! version that reads the file. So any change to what it covers or how
 //! the bytes are laid out silently stops every existing tombstone from
 //! matching, and the records they deleted come back. Such a change needs
-//! a new tombstone key suffix (the `.v1` in
-//! [`crate::TOMBSTONE_CUSTOM_DATA_KEY`]) and a reader for the old one;
+//! a new version suffix (`.v2` now) on
+//! [`crate::TOMBSTONE_CUSTOM_DATA_KEY`] and a reader for the old one;
 //! `pinned_known_answer` fails if the hash changes. The hash is this
 //! crate's own: other KeePass implementations don't compute it.
 //!
