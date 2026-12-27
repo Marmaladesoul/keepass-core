@@ -21,15 +21,14 @@ use crate::entry_merge::{AttachmentAutoResolution, Side};
 use crate::field_access::{
     copy_field, copy_uncompared, overlay_auto_resolutions, remove_field, same_uncompared,
 };
-use crate::hash::{entry_content_hash, sha256};
+use crate::hash::entry_content_hash;
 use crate::history_merge::{Lineage, merge_histories};
 use crate::or_set::{BothSlots, read_both_slots, settle_slot};
 use crate::outcome::PerEntryPlan;
 use crate::resolution::{AttachmentChoice, ConflictSide, DeleteEditChoice};
-use crate::time::{later_wins, second_resolution, strictly_after};
+use crate::time::{later_wins, second_resolution};
 use crate::tombstone::{
-    ATTACHMENT_TOMBSTONE_CUSTOM_DATA_KEY, AttachmentTombstone, HistoryTombstone,
-    TAG_STATE_CUSTOM_DATA_KEY, TOMBSTONE_CUSTOM_DATA_KEY, TagState, TombstoneSet, tombstone_set,
+    HistoryTombstone, TOMBSTONE_CUSTOM_DATA_KEY, TombstoneSet, tombstone_set,
     union_history_tombstones,
 };
 use crate::{MergeError, MergeOutcome, Resolution};
@@ -294,14 +293,7 @@ pub(super) fn apply_entry_conflict_resolutions(
             icon_choice,
             remap,
         );
-        apply_merged_tags(
-            &mut merged,
-            outcome,
-            conflict.entry_id,
-            &conflict.local,
-            &conflict.remote,
-        );
-        apply_attachment_tombstones(&mut merged, &conflict.local, &conflict.remote, remap);
+        apply_merged_tags(&mut merged, outcome, conflict.entry_id);
         if let Some(slot) = local_root.entry_mut(conflict.entry_id) {
             *slot = merged;
         }
@@ -309,185 +301,15 @@ pub(super) fn apply_entry_conflict_resolutions(
 }
 
 /// Overwrite `merged.tags` with the per-entry merged tag set the
-/// classifier stashed during `merge`, then run the
-/// `keys.tag_state.v1` tombstone filter pass and persist the unioned
-/// tag-state back onto `merged.custom_data`.
-///
-/// The classifier's merged set is the LCA-3-way outcome (see
-/// `internal design notes`); the tombstone pass on top is
-/// the kdbx-invisible "this tag was explicitly removed, do not
-/// resurrect it" signal documented in the design notes §4.
-/// For each tag in the merged set we look up its tombstone (if any)
-/// and ask: is the most recent side that holds this tag carrying an
-/// mtime newer than the tombstone's `at`? If yes, the tag was re-added
-/// after the tombstone — keep it. If no (or only the tombstoned side
-/// has it), drop. KDBX has no per-tag add-time so the holding entry's
-/// `last_modification_time` is the spec-proxy add-time.
+/// classifier stashed during `merge`.
 ///
 /// Apply runs only when the entry landed in some bucket, so the
 /// no-stash branch is the omitted-entry case and we leave
-/// `merged.tags` (and the persisted tag-state) alone.
-pub(super) fn apply_merged_tags(
-    merged: &mut Entry,
-    outcome: &MergeOutcome,
-    id: EntryId,
-    local_entry: &Entry,
-    remote_entry: &Entry,
-) {
-    let Some(set) = outcome.per_entry.get(&id).map(|p| &p.merged_tags) else {
-        return;
-    };
-
-    // Parse + union both sides' tag-state tombstones. A state that
-    // doesn't parse reads as empty and doesn't fail the merge; the
-    // merged entry then keeps local's as it was (see
-    // `BothSlots::parsed`).
-    let states: BothSlots<TagState> = read_both_slots(
-        &local_entry.custom_data,
-        &remote_entry.custom_data,
-        TAG_STATE_CUSTOM_DATA_KEY,
-    );
-    let unioned = crate::tombstone::union_tag_states(&states.local, &states.remote);
-
-    let local_set: std::collections::BTreeSet<&str> =
-        local_entry.tags.iter().map(String::as_str).collect();
-    let remote_set: std::collections::BTreeSet<&str> =
-        remote_entry.tags.iter().map(String::as_str).collect();
-    let local_mtime = local_entry.times.last_modification_time;
-    let remote_mtime = remote_entry.times.last_modification_time;
-
-    let mut filtered: Vec<String> = Vec::with_capacity(set.len());
-    for tag in set {
-        let kept = match unioned.remove.get(tag) {
-            None => true,
-            Some(rm) => {
-                let local_add_time = local_set.contains(tag.as_str()).then_some(local_mtime);
-                let remote_add_time = remote_set.contains(tag.as_str()).then_some(remote_mtime);
-                let latest_add: Option<chrono::DateTime<chrono::Utc>> =
-                    [local_add_time, remote_add_time]
-                        .into_iter()
-                        .flatten()
-                        .flatten()
-                        .max();
-                // Re-add wins iff a concrete add-time is strictly newer
-                // than the tombstone's `at`. An absent mtime on the
-                // holding side can't beat a concrete tombstone time —
-                // conservative: don't resurrect a tombstoned tag on
-                // unknown provenance.
-                strictly_after(latest_add, rm.at)
-            }
-        };
-        if kept {
-            filtered.push(tag.clone());
-        }
+/// `merged.tags` alone.
+pub(super) fn apply_merged_tags(merged: &mut Entry, outcome: &MergeOutcome, id: EntryId) {
+    if let Some(plan) = outcome.per_entry.get(&id) {
+        merged.tags = plan.merged_tags.iter().cloned().collect();
     }
-    merged.tags = filtered;
-
-    // Persist the unioned tag-state so the tombstones propagate to
-    // peers on the next sync round.
-    settle_slot(
-        &mut merged.custom_data,
-        &local_entry.custom_data,
-        TAG_STATE_CUSTOM_DATA_KEY,
-        states.parsed,
-        &unioned,
-        unioned.is_empty(),
-    );
-}
-
-/// Run the `keys.attachment_tombstones.v1` filter pass on top of the
-/// merged entry's final attachment list, and persist the unioned
-/// tombstones back onto `merged.custom_data`.
-///
-/// Mirrors `apply_merged_tags` in shape: parse both sides, union by
-/// `(filename, hash)` with earliest `at` winning, then drop any
-/// attachment whose `(filename, hash)` is tombstoned unless the
-/// holding side's mtime is strictly newer than the tombstone's `at`
-/// (the spec §4 re-add escape hatch). `remap` has already rebound any
-/// remote-sourced refs by the time this runs, so every attachment on
-/// `merged` (and on `local_entry`) indexes into the local pool, while
-/// `remote_entry`'s untouched refs still index the remote pool.
-pub(super) fn apply_attachment_tombstones(
-    merged: &mut Entry,
-    local_entry: &Entry,
-    remote_entry: &Entry,
-    remap: &BinaryPoolRemap<'_>,
-) {
-    let binaries = remap.local_binaries();
-    let tombstones: BothSlots<Vec<AttachmentTombstone>> = read_both_slots(
-        &local_entry.custom_data,
-        &remote_entry.custom_data,
-        ATTACHMENT_TOMBSTONE_CUSTOM_DATA_KEY,
-    );
-    // Nothing to filter or write; but a list that didn't parse still
-    // has local's slot kept below.
-    if tombstones.parsed && tombstones.local.is_empty() && tombstones.remote.is_empty() {
-        return;
-    }
-    let unioned =
-        crate::tombstone::union_attachment_tombstones(&tombstones.local, &tombstones.remote);
-    let lookup: std::collections::HashMap<
-        (String, [u8; 32]),
-        &crate::tombstone::AttachmentTombstone,
-    > = unioned
-        .iter()
-        .map(|t| ((t.filename.clone(), t.hash), t))
-        .collect();
-
-    let local_set: std::collections::HashMap<&str, [u8; 32]> = local_entry
-        .attachments
-        .iter()
-        .filter_map(|a| {
-            let bin = binaries.get(a.ref_id as usize)?;
-            Some((a.name.as_str(), sha256(&bin.data)))
-        })
-        .collect();
-    let remote_set: std::collections::HashMap<&str, [u8; 32]> = remote_entry
-        .attachments
-        .iter()
-        .filter_map(|a| {
-            let bin = remap.remote_binaries().get(a.ref_id as usize)?;
-            Some((a.name.as_str(), sha256(&bin.data)))
-        })
-        .collect();
-    let local_mtime = local_entry.times.last_modification_time;
-    let remote_mtime = remote_entry.times.last_modification_time;
-
-    merged.attachments.retain(|att| {
-        let Some(bin) = binaries.get(att.ref_id as usize) else {
-            // Corrupt ref — preserve, matches the conservative posture
-            // elsewhere in the crate.
-            return true;
-        };
-        let hash = sha256(&bin.data);
-        let key = (att.name.clone(), hash);
-        let Some(rm) = lookup.get(&key) else {
-            return true;
-        };
-        // Re-attach wins iff a holding side carries this same
-        // (filename, hash) with mtime strictly newer than the
-        // tombstone's `at`. Unknown mtime conservatively loses to a
-        // concrete tombstone — same posture as tag-state filtering.
-        let local_add = local_set
-            .get(att.name.as_str())
-            .filter(|h| **h == hash)
-            .and(local_mtime);
-        let remote_add = remote_set
-            .get(att.name.as_str())
-            .filter(|h| **h == hash)
-            .and(remote_mtime);
-        let latest_add = [local_add, remote_add].into_iter().flatten().max();
-        strictly_after(latest_add, rm.at)
-    });
-
-    settle_slot(
-        &mut merged.custom_data,
-        &local_entry.custom_data,
-        ATTACHMENT_TOMBSTONE_CUSTOM_DATA_KEY,
-        tombstones.parsed,
-        &unioned,
-        unioned.is_empty(),
-    );
 }
 
 /// Build the post-resolution entry: clone the local side, apply what the

@@ -1,5 +1,5 @@
 //! OR-set CRDT primitives shared by the `<CustomData>`-hosted merge
-//! surfaces: history / attachment / tag tombstones ([`crate::tombstone`])
+//! surfaces: history tombstones ([`crate::tombstone`])
 //! and conflict resolutions ([`crate::conflict_resolution`]).
 //!
 //! Each of those surfaces stores a set of self-describing records in a

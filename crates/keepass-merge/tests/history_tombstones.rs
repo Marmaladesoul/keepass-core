@@ -8,19 +8,13 @@
 //! See `internal design notes` (in the Keys repo)
 //! for the §8 test list this file implements.
 
-use std::fmt::Write as _;
-
 use chrono::{TimeZone, Utc};
-use keepass_core::model::{
-    Attachment, Binary, CustomDataItem, Entry, EntryId, GroupId, Timestamps, Vault,
-};
+use keepass_core::model::{CustomDataItem, Entry, EntryId, GroupId, Timestamps, Vault};
 use keepass_merge::{
-    ATTACHMENT_TOMBSTONE_CUSTOM_DATA_KEY, Classification, Granularity, HistoryTombstone,
-    ParkConflictsConfig, Resolution, TAG_STATE_CUSTOM_DATA_KEY, TOMBSTONE_CUSTOM_DATA_KEY,
-    TombstoneReason, add_history_tombstone, apply_merge, apply_merge_park_conflicts, classify,
-    merge, parse_tombstones, reconcile_history_tombstones,
+    Classification, Granularity, HistoryTombstone, ParkConflictsConfig, Resolution,
+    TOMBSTONE_CUSTOM_DATA_KEY, TombstoneReason, add_history_tombstone, apply_merge,
+    apply_merge_park_conflicts, classify, merge, parse_tombstones, reconcile_history_tombstones,
 };
-use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
 // ---------------------------------------------------------------------------
@@ -645,104 +639,61 @@ fn a_tombstone_list_that_does_not_parse_is_left_as_it_was() {
     // A value written in a form this version can't read: corrupt, or
     // from a newer version.
     let unreadable = "[{\"written by\": \"a newer version\"}]";
-    let payload = b"attached";
-    let hash = Sha256::digest(payload)
-        .iter()
-        .fold(String::new(), |mut hex, b| {
-            // Writing to a String can't fail.
-            let _ = write!(hex, "{b:02x}");
-            hex
-        });
-    let at = "2026-05-05T00:00:00Z";
-    // The attachment and tag-state slots, with a value that removes the
-    // entry's attachment `f` and its tag `t`. The history slot's value is
-    // written by `add_history_tombstone`, removing the record `old`.
-    let readable = |key: &str| match key {
-        ATTACHMENT_TOMBSTONE_CUSTOM_DATA_KEY => {
-            format!(r#"[{{"filename":"f","hash":"{hash}","at":"{at}"}}]"#)
-        }
-        _ => format!(r#"{{"remove":{{"t":{{"at":"{at}"}}}}}}"#),
-    };
     let old = ("old", (2026, 5, 1));
     let a = ("a", (2026, 5, 2));
-    // (local, remote) versions of entry 1, each holding the attachment
-    // and the tag: remote edited it, local edited it, or both did (a
-    // conflict, parked for the caller).
-    let with_extras = |mut v: Vault| {
-        v.binaries.push(Binary::new(payload.to_vec(), false));
-        let entry = first_entry_mut(&mut v);
-        entry.attachments.push(Attachment::new("f", 0));
-        entry.tags.push("t".to_owned());
-        v
-    };
-    let edited =
-        |title: &str, day: u32| with_extras(vault_with_entry(1, title, (2026, 5, day), &[old, a]));
-    let unedited = || with_extras(vault_with_entry(1, "a", (2026, 5, 2), &[old]));
+    // (local, remote) versions of entry 1: remote edited it, local edited
+    // it, or both did (a conflict, parked for the caller).
+    let edited = |title: &str, day: u32| vault_with_entry(1, title, (2026, 5, day), &[old, a]);
+    let unedited = || vault_with_entry(1, "a", (2026, 5, 2), &[old]);
     let scenarios = [
         ("remote edited", unedited(), edited("b", 3)),
         ("local edited", edited("b", 3), unedited()),
         ("both edited", edited("l", 3), edited("r", 4)),
     ];
-    let keys = [
-        TOMBSTONE_CUSTOM_DATA_KEY,
-        ATTACHMENT_TOMBSTONE_CUSTOM_DATA_KEY,
-        TAG_STATE_CUSTOM_DATA_KEY,
-    ];
-    for key in keys {
-        for (scenario, local, remote) in &scenarios {
-            for unreadable_on_local in [true, false] {
-                let case = format!("{key}, {scenario}, unreadable on local: {unreadable_on_local}");
-                let (mut local, mut remote) = (local.clone(), remote.clone());
-                let (unreadable_side, readable_side) = if unreadable_on_local {
-                    (&mut local, &mut remote)
-                } else {
-                    (&mut remote, &mut local)
-                };
-                first_entry_mut(unreadable_side)
-                    .custom_data
-                    .push(CustomDataItem::new(
-                        key.to_owned(),
-                        unreadable.to_owned(),
-                        None,
-                    ));
-                if key == TOMBSTONE_CUSTOM_DATA_KEY {
-                    let record = first_entry(readable_side).history[0].clone();
-                    add_history_tombstone(
-                        first_entry_mut(readable_side),
-                        &record,
-                        &[],
-                        TombstoneReason::UserDelete,
-                        None,
-                        ts(2026, 5, 5),
-                    )
-                    .unwrap();
-                } else {
-                    first_entry_mut(readable_side)
-                        .custom_data
-                        .push(CustomDataItem::new(key.to_owned(), readable(key), None));
-                }
-                let local_slot = slot(first_entry(&local), key);
+    for (scenario, local, remote) in &scenarios {
+        for unreadable_on_local in [true, false] {
+            let case = format!("{scenario}, unreadable on local: {unreadable_on_local}");
+            let (mut local, mut remote) = (local.clone(), remote.clone());
+            let (unreadable_side, readable_side) = if unreadable_on_local {
+                (&mut local, &mut remote)
+            } else {
+                (&mut remote, &mut local)
+            };
+            first_entry_mut(unreadable_side)
+                .custom_data
+                .push(CustomDataItem::new(
+                    TOMBSTONE_CUSTOM_DATA_KEY.to_owned(),
+                    unreadable.to_owned(),
+                    None,
+                ));
+            let record = first_entry(readable_side).history[0].clone();
+            add_history_tombstone(
+                first_entry_mut(readable_side),
+                &record,
+                &[],
+                TombstoneReason::UserDelete,
+                None,
+                ts(2026, 5, 5),
+            )
+            .unwrap();
+            let local_slot = slot(first_entry(&local), TOMBSTONE_CUSTOM_DATA_KEY);
 
-                let outcome = merge(&local, &remote).expect("merge");
-                apply_merge_park_conflicts(
-                    &mut local,
-                    &remote,
-                    &outcome,
-                    &ParkConflictsConfig::with_now(ts(2026, 5, 6)),
-                )
-                .expect("apply");
-                let merged = first_entry(&local);
-                assert_eq!(slot(merged, key), local_slot, "{case}");
-                // What the readable list removes is still removed.
-                let removed = match key {
-                    TOMBSTONE_CUSTOM_DATA_KEY => history_titles(merged).contains(&"old"),
-                    ATTACHMENT_TOMBSTONE_CUSTOM_DATA_KEY => {
-                        merged.attachments.iter().any(|att| att.name == "f")
-                    }
-                    _ => merged.tags.iter().any(|tag| tag == "t"),
-                };
-                assert!(!removed, "{case}: still present");
-            }
+            let outcome = merge(&local, &remote).expect("merge");
+            apply_merge_park_conflicts(
+                &mut local,
+                &remote,
+                &outcome,
+                &ParkConflictsConfig::with_now(ts(2026, 5, 6)),
+            )
+            .expect("apply");
+            let merged = first_entry(&local);
+            assert_eq!(
+                slot(merged, TOMBSTONE_CUSTOM_DATA_KEY),
+                local_slot,
+                "{case}"
+            );
+            // What the readable list removes is still removed.
+            assert!(!history_titles(merged).contains(&"old"), "{case}");
         }
     }
 }
