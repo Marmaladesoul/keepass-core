@@ -20,99 +20,170 @@
 
 use std::collections::{HashMap, HashSet};
 
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD_NO_PAD;
 use chrono::{DateTime, Utc};
 use keepass_core::model::{Binary, CustomDataItem, Entry};
 use serde::{Deserialize, Serialize};
 
 use crate::hash::{entry_content_hash, entry_content_hash_with_attachments_protected};
-use crate::or_set::{
-    OrSetMember, TombstoneMember, earliest_wins, read_custom_data_slot, union_by_key,
-    write_custom_data_slot,
-};
+use crate::or_set::{read_custom_data_slot, union_by_key, write_custom_data_slot};
+use crate::time::second_resolution;
 
-/// `<CustomData>` key under which the tombstone list lives on each entry.
-/// Suffix `.v1` reserves room for schema migration.
-pub const TOMBSTONE_CUSTOM_DATA_KEY: &str = "keys.history_tombstones.v1";
+/// `<CustomData>` key under which the tombstone list lives on each entry,
+/// as a [`TombstoneList`].
+pub const TOMBSTONE_CUSTOM_DATA_KEY: &str = "keys.history_tombstones.v2";
 
-/// Why a history record was tombstoned. Mostly UX-flavoured: the
-/// merge crate filters on the `(mtime, hash)` pair regardless. Other
-/// kinds may be added; `#[non_exhaustive]` lets us do that safely.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-#[non_exhaustive]
-pub enum TombstoneReason {
-    /// The user explicitly deleted this history record (privacy /
-    /// cleanup intent — the strongest form of "this should stay
-    /// gone").
-    UserDelete,
-    /// Auto-merge resolved a field-LWW conflict; the loser snapshot
-    /// is being cleaned up. See `the design notes`.
-    ConflictCleanup,
-    /// `Meta::HistoryMaxItems` truncation evicted this record.
-    QuotaTrim,
-    /// Anything else — preserves forward-compat for future code paths.
-    ///
-    /// Also what a reason this version doesn't know (one a newer version
-    /// wrote) reads as, so the list holding it still parses and its
-    /// tombstones still apply. Such a reason is written back as `other`;
-    /// the merge never acts on the reason, only on `(mtime, hash)`.
-    #[serde(other)]
-    Other,
+/// Why a version left an entry's history, which decides what a copy that
+/// still holds it does. Both say that this entry went through the version, so
+/// it can be the common ancestor of a merge.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum TombstoneKind {
+    /// Someone deleted it: every copy drops it. Ordered first, as it wins
+    /// over [`Self::Trimmed`] when both name one version.
+    Removed,
+    /// It was dropped to fit a copy's history limits. No other copy drops it
+    /// for that.
+    Trimmed,
 }
 
-impl TombstoneReason {
-    /// Orders reasons for breaking an exact tie between two records of
-    /// one deletion: specific reasons first, by their name as stored,
-    /// then [`Self::Other`]. Built from the stored name, so every version
-    /// that knows both reasons orders them alike, and one that knows only
-    /// one reads the other as `Other`, which sorts last.
-    pub(crate) fn tie_order(self) -> (bool, String) {
-        let name = serde_json::to_string(&self).expect("a reason serialises infallibly");
-        (self == Self::Other, name)
-    }
+/// The part of a version's content hash a tombstone stores. With the
+/// version's second beside it, half the hash is ample to tell apart the
+/// versions of one entry.
+pub(crate) type Fingerprint = [u8; FINGERPRINT_LEN];
+const FINGERPRINT_LEN: usize = 16;
+
+/// The [`Fingerprint`] of a content hash.
+pub(crate) fn fingerprint(hash: &[u8; 32]) -> Fingerprint {
+    std::array::from_fn(|i| hash[i])
 }
 
-/// One tombstoned history record.
+/// A version an entry went through and no longer holds in its history.
 ///
-/// Identified by `(mtime, hash)`: `mtime` alone is not a unique key
+/// Identified by `(mtime, fingerprint)`: `mtime` alone is not a unique key
 /// because `merge_histories` (crate-private) tolerates multiple
 /// records sharing an mtime when their content differs.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct HistoryTombstone {
-    /// Last-modification-time of the tombstoned record.
+    /// Last-modification-time of the version, in whole seconds: what a
+    /// KDBX file keeps of it.
     ///
     /// `None` is a legitimate value — KDBX permits history records
     /// without timestamps, and we tombstone them like any other.
     pub mtime: Option<DateTime<Utc>>,
 
-    /// Content hash of the tombstoned record (computed via the
-    /// merge crate's internal `entry_content_hash`).
-    #[serde(with = "hex_array_32")]
-    pub hash: [u8; 32],
+    /// The first half of the version's content hash (the merge crate's
+    /// internal `entry_content_hash`).
+    pub fingerprint: [u8; FINGERPRINT_LEN],
 
-    /// When this tombstone was issued. Used as the union tiebreaker
-    /// when the same `(mtime, hash)` is tombstoned independently on
-    /// two peers: we keep the earlier `at` so deletion-time
-    /// provenance reflects when the user-intent first occurred.
-    pub at: DateTime<Utc>,
+    /// What another copy does about it.
+    pub kind: TombstoneKind,
+}
 
-    /// Optional originating user/device public key, hex-encoded on
-    /// the wire. `None` is permitted for pre-P2P single-user contexts.
-    #[serde(default, with = "hex_array_32_opt")]
-    pub by: Option<[u8; 32]>,
+impl HistoryTombstone {
+    /// The tombstone for `version`, whose attachments are in `binaries`.
+    pub(crate) fn of(version: &Entry, binaries: &[Binary], kind: TombstoneKind) -> Self {
+        Self {
+            mtime: second_resolution(version.times.last_modification_time),
+            fingerprint: fingerprint(&entry_content_hash(version, binaries)),
+            kind,
+        }
+    }
 
-    /// What kind of deletion this represents.
-    pub reason: TombstoneReason,
+    /// The version this names.
+    fn identity(&self) -> VersionIdentity {
+        (self.mtime, self.fingerprint)
+    }
+}
+
+/// An entry's tombstones as stored: for each kind, its tombstones separated
+/// by spaces, each the version's Unix second (nothing, if it has no time), a
+/// colon and its fingerprint in unpadded base64. About 34 bytes each, as an
+/// entry keeps them for good.
+///
+/// A kind this version doesn't know makes the list unreadable, not shorter:
+/// one rewritten without it would lose it from every copy.
+#[derive(Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(try_from = "StoredTombstones", into = "StoredTombstones")]
+pub(crate) struct TombstoneList(pub(crate) Vec<HistoryTombstone>);
+
+#[derive(Default, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+struct StoredTombstones {
+    #[serde(skip_serializing_if = "String::is_empty")]
+    removed: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    trimmed: String,
+}
+
+// Serde's `into` converts a clone.
+impl Clone for TombstoneList {
+    fn clone(&self) -> Self {
+        Self(self.0.clone())
+    }
+}
+
+impl From<TombstoneList> for StoredTombstones {
+    fn from(list: TombstoneList) -> Self {
+        let of_kind = |kind| {
+            let stored: Vec<String> = list
+                .0
+                .iter()
+                .filter(|t| t.kind == kind)
+                .map(|t| {
+                    let second = t.mtime.map(|m| m.timestamp().to_string());
+                    let fingerprint = STANDARD_NO_PAD.encode(t.fingerprint);
+                    format!("{}:{fingerprint}", second.unwrap_or_default())
+                })
+                .collect();
+            stored.join(" ")
+        };
+        Self {
+            removed: of_kind(TombstoneKind::Removed),
+            trimmed: of_kind(TombstoneKind::Trimmed),
+        }
+    }
+}
+
+impl TryFrom<StoredTombstones> for TombstoneList {
+    type Error = String;
+
+    fn try_from(stored: StoredTombstones) -> Result<Self, String> {
+        let kinds = [
+            (TombstoneKind::Removed, &stored.removed),
+            (TombstoneKind::Trimmed, &stored.trimmed),
+        ];
+        let mut list = Vec::new();
+        for (kind, tombstones) in kinds {
+            for tombstone in tombstones.split_whitespace() {
+                let (second, encoded) = tombstone.split_once(':').ok_or("no colon")?;
+                let mtime = if second.is_empty() {
+                    None
+                } else {
+                    let second = second.parse().map_err(|_| "bad second")?;
+                    Some(DateTime::from_timestamp(second, 0).ok_or("second out of range")?)
+                };
+                let decoded = STANDARD_NO_PAD.decode(encoded).map_err(|e| e.to_string())?;
+                let fingerprint = decoded.try_into().map_err(|_| "bad fingerprint length")?;
+                list.push(HistoryTombstone {
+                    mtime,
+                    fingerprint,
+                    kind,
+                });
+            }
+        }
+        Ok(Self(list))
+    }
 }
 
 /// One version of an entry, as a [`HistoryTombstone`] names it: its
-/// modification time, at second resolution, and content hash.
-pub(crate) type VersionIdentity = (Option<DateTime<Utc>>, [u8; 32]);
+/// modification time, at second resolution, and content fingerprint.
+pub(crate) type VersionIdentity = (Option<DateTime<Utc>>, Fingerprint);
 
 /// A tombstone list as a lookup, by the second of the versions it names.
 #[derive(Debug, Default)]
-pub(crate) struct TombstoneSet(HashMap<Option<DateTime<Utc>>, HashSet<[u8; 32]>>);
+pub(crate) struct TombstoneSet(HashMap<Option<DateTime<Utc>>, HashSet<Fingerprint>>);
 
 impl TombstoneSet {
     /// The identity under which a tombstone here names `version`, whose
@@ -130,17 +201,19 @@ impl TombstoneSet {
         hash: [u8; 32],
         binaries: &[Binary],
     ) -> Option<VersionIdentity> {
-        let second = crate::time::second_resolution(version.times.last_modification_time);
+        let second = second_resolution(version.times.last_modification_time);
         let named = self.0.get(&second)?;
-        let hash = if named.contains(&hash) || version.attachments.is_empty() {
-            hash
+        let as_stored = fingerprint(&hash);
+        let found = if named.contains(&as_stored) || version.attachments.is_empty() {
+            as_stored
         } else {
             [true, false]
                 .map(|p| entry_content_hash_with_attachments_protected(version, binaries, p))
-                .into_iter()
-                .find(|hash| named.contains(hash))?
+                .iter()
+                .map(fingerprint)
+                .find(|found| named.contains(found))?
         };
-        named.contains(&hash).then_some((second, hash))
+        named.contains(&found).then_some((second, found))
     }
 
     pub(crate) fn contains(&self, (second, hash): &VersionIdentity) -> bool {
@@ -164,11 +237,31 @@ impl FromIterator<VersionIdentity> for TombstoneSet {
     }
 }
 
+/// The versions a tombstone list says were deleted, which every copy drops:
+/// not those one copy trimmed. Whatever takes a version out of a history, or
+/// keeps one from it, goes by this.
+#[derive(Debug, Default)]
+pub(crate) struct RemovedVersions(TombstoneSet);
+
+impl RemovedVersions {
+    pub(crate) fn among(tombstones: &[HistoryTombstone]) -> Self {
+        let removed = tombstones
+            .iter()
+            .filter(|t| t.kind == TombstoneKind::Removed);
+        Self(removed.map(HistoryTombstone::identity).collect())
+    }
+
+    /// Whether `version` was deleted (see [`TombstoneSet::naming`]).
+    pub(crate) fn include(&self, version: &Entry, hash: [u8; 32], binaries: &[Binary]) -> bool {
+        self.0.naming(version, hash, binaries).is_some()
+    }
+}
+
 /// Errors that can occur while reading or modifying an entry's
 /// tombstone list.
 #[derive(Debug, thiserror::Error)]
 pub enum TombstoneError {
-    /// The entry's `keys.history_tombstones.v1` value couldn't be
+    /// The entry's `keys.history_tombstones.v2` value couldn't be
     /// parsed as JSON. Indicates a corrupt or
     /// version-incompatible vault.
     #[error("failed to parse tombstone list: {0}")]
@@ -185,10 +278,8 @@ pub enum TombstoneError {
 pub fn parse_tombstones(
     custom_data: &[CustomDataItem],
 ) -> Result<Vec<HistoryTombstone>, TombstoneError> {
-    Ok(read_custom_data_slot(
-        custom_data,
-        TOMBSTONE_CUSTOM_DATA_KEY,
-    )?)
+    let list: TombstoneList = read_custom_data_slot(custom_data, TOMBSTONE_CUSTOM_DATA_KEY)?;
+    Ok(list.0)
 }
 
 /// Replace (or, when `tombstones` is empty, remove) the tombstone
@@ -205,7 +296,7 @@ pub(crate) fn write_tombstones_to_custom_data(
     write_custom_data_slot(
         custom_data,
         TOMBSTONE_CUSTOM_DATA_KEY,
-        tombstones,
+        &TombstoneList(tombstones.to_vec()),
         tombstones.is_empty(),
         last_modified,
     );
@@ -215,52 +306,24 @@ pub(crate) fn write_tombstones_to_custom_data(
 // Set-union semantics.
 // ---------------------------------------------------------------------------
 
-/// Union two tombstone lists by `(mtime, hash)`. When the same pair
-/// is present on both sides we keep the one with the earlier `at`
-/// (the original deletion event), then the lexicographically smaller
-/// `by` as a deterministic last-resort tiebreaker.
+/// Union two tombstone lists by the version named. One that is deleted on
+/// either side and only trimmed on the other is deleted.
 ///
-/// Output is sorted by `(mtime, hash)` so the JSON representation is
+/// Output is sorted by version so the stored representation is
 /// stable for property tests and visual diffing.
 #[must_use]
 pub(crate) fn union_history_tombstones(
     a: &[HistoryTombstone],
     b: &[HistoryTombstone],
 ) -> Vec<HistoryTombstone> {
-    union_by_key(a, b, |t| (t.mtime, t.hash), earliest_wins)
+    union_by_key(a, b, HistoryTombstone::identity, |candidate, incumbent| {
+        candidate.kind < incumbent.kind
+    })
 }
 
-impl HistoryTombstone {
-    /// The version this names.
-    fn identity(&self) -> VersionIdentity {
-        (crate::time::second_resolution(self.mtime), self.hash)
-    }
-}
-
-impl OrSetMember for HistoryTombstone {
-    fn issued_at(&self) -> DateTime<Utc> {
-        self.at
-    }
-    fn origin(&self) -> Option<[u8; 32]> {
-        self.by
-    }
-}
-
-impl TombstoneMember for HistoryTombstone {
-    fn reason(&self) -> TombstoneReason {
-        self.reason
-    }
-}
-
-/// Compact a tombstone list into the `(mtime, hash)` lookup set used
-/// by [`crate::history_merge::merge_histories`] to filter records.
-///
-/// The `mtime` component is truncated to whole-second resolution
-/// ([`crate::time::second_resolution`]) so it matches the coarsened
-/// dedup key the history paths look up with: a tombstone issued against
-/// a millisecond-precise mtime must still fire against the same record
-/// once the KDBX round-trip has truncated it to a whole second (and
-/// vice-versa). See `the design notes` Bug A.
+/// Every version a tombstone list names, deleted or trimmed: those the entry
+/// went through ([`TombstoneSet`]). What drops a version from a history goes
+/// by [`RemovedVersions`] instead.
 #[must_use]
 pub(crate) fn tombstone_set(tombstones: &[HistoryTombstone]) -> TombstoneSet {
     tombstones.iter().map(HistoryTombstone::identity).collect()
@@ -270,56 +333,39 @@ pub(crate) fn tombstone_set(tombstones: &[HistoryTombstone]) -> TombstoneSet {
 // Public action API.
 // ---------------------------------------------------------------------------
 
-/// Tombstone a history record.
+/// Note that `version` left `entry`'s history: deleted, or trimmed to fit
+/// the history limits.
 ///
-/// Removes any record from `entry.history` matching
-/// `(record_to_delete.mtime, hash_of_record_to_delete)` and adds a
-/// corresponding [`HistoryTombstone`] to the entry's
-/// `keys.history_tombstones.v1` custom_data.
+/// Removes any record of it from `entry.history` and adds a
+/// [`HistoryTombstone`] to the entry's list
+/// ([`TOMBSTONE_CUSTOM_DATA_KEY`]).
 ///
-/// Idempotent: if the same `(mtime, hash)` is already tombstoned on
-/// the entry, the existing tombstone is preserved (we keep the
-/// earlier `at`) and history is left as-is.
+/// Idempotent: a version already noted keeps its tombstone, except that
+/// one noted as trimmed becomes deleted if it now is.
 ///
-/// If `record_to_delete` is not present in `entry.history` (e.g.
-/// already removed by a prior merge), the tombstone is still added.
-/// This matters for replay safety and for the case where the loser
-/// of a field-LWW conflict is being cleaned up but a stale peer's
-/// view still holds it.
+/// If `version` is not present in `entry.history` (e.g. already removed
+/// by a prior merge, or by the caller), the tombstone is still added.
 ///
 /// # Errors
 ///
 /// Returns [`TombstoneError::Parse`] only if the entry already has
-/// a malformed `keys.history_tombstones.v1` value. A fresh entry
-/// (no prior tombstones) never errors.
+/// a malformed list. A fresh entry (no prior tombstones) never errors.
 pub fn add_history_tombstone(
     entry: &mut Entry,
-    record_to_delete: &Entry,
+    version: &Entry,
     binaries: &[Binary],
-    reason: TombstoneReason,
-    by: Option<[u8; 32]>,
+    kind: TombstoneKind,
     now: DateTime<Utc>,
 ) -> Result<(), TombstoneError> {
-    let hash = entry_content_hash(record_to_delete, binaries);
-    let mtime = record_to_delete.times.last_modification_time;
-
-    // Drop matching record from history (may be absent — that's fine).
+    let existing = parse_tombstones(&entry.custom_data)?;
+    let hash = entry_content_hash(version, binaries);
+    let mtime = version.times.last_modification_time;
     entry.history.retain(|h| {
         h.times.last_modification_time != mtime || entry_content_hash(h, binaries) != hash
     });
-
-    // Merge into existing tombstone list.
-    let mut existing = parse_tombstones(&entry.custom_data)?;
-    let new_tombstone = HistoryTombstone {
-        mtime,
-        hash,
-        at: now,
-        by,
-        reason,
-    };
-    let merged = union_history_tombstones(&existing, std::slice::from_ref(&new_tombstone));
-    existing = merged;
-    write_tombstones_to_custom_data(&mut entry.custom_data, &existing, Some(now));
+    let added = HistoryTombstone::of(version, binaries, kind);
+    let merged = union_history_tombstones(&existing, std::slice::from_ref(&added));
+    write_tombstones_to_custom_data(&mut entry.custom_data, &merged, Some(now));
     Ok(())
 }
 
@@ -338,11 +384,11 @@ pub fn add_history_tombstone(
 /// Steps, all delegating to the canonical OR-set helpers so the two
 /// ingest paths can't drift on the CRDT:
 ///
-/// 1. Union `entry`'s `keys.history_tombstones.v1` list with those of the
+/// 1. Union `entry`'s `keys.history_tombstones.v2` list with those of the
 ///    peer's that name a version `entry` holds
 ///    (`union_history_tombstones`).
-/// 2. Drop from `entry.history` every record matching a unioned
-///    tombstone (`TombstoneSet::naming`).
+/// 2. Drop from `entry.history` every record either side deleted
+///    (`RemovedVersions`), but not one only trimmed.
 /// 3. Write the unioned set back to `entry.custom_data`
 ///    (`None` last-modified — this is a pure merge step, no wall-clock).
 ///
@@ -364,7 +410,7 @@ pub fn add_history_tombstone(
 /// # Errors
 ///
 /// Returns [`TombstoneError::Parse`] if either side already carries a
-/// malformed `keys.history_tombstones.v1` value.
+/// malformed `keys.history_tombstones.v2` value.
 pub fn reconcile_history_tombstones(
     entry: &mut Entry,
     peer: &Entry,
@@ -378,15 +424,12 @@ pub fn reconcile_history_tombstones(
         return Ok(false);
     }
 
-    let named_by = |set: &TombstoneSet, version: &Entry| {
-        set.naming(version, entry_content_hash(version, binaries), binaries)
-    };
     let peer_set = tombstone_set(&peer_ts);
     let held: HashSet<VersionIdentity> = entry
         .history
         .iter()
         .chain(std::iter::once(&*entry))
-        .filter_map(|version| named_by(&peer_set, version))
+        .filter_map(|v| peer_set.naming(v, entry_content_hash(v, binaries), binaries))
         .collect();
     let peer_ts: Vec<HistoryTombstone> = peer_ts
         .into_iter()
@@ -394,11 +437,13 @@ pub fn reconcile_history_tombstones(
         .collect();
 
     let unioned = union_history_tombstones(&local_ts, &peer_ts);
-    let ts_set = tombstone_set(&unioned);
+    let removed = RemovedVersions::among(&unioned);
 
-    // Prune local history records the unioned set tombstones.
+    // Prune local history records deleted on either side.
     let before = entry.history.len();
-    entry.history.retain(|h| named_by(&ts_set, h).is_none());
+    entry
+        .history
+        .retain(|h| !removed.include(h, entry_content_hash(h, binaries), binaries));
     let pruned = entry.history.len() != before;
 
     // Did the tombstone list itself grow / change? Compare against the
@@ -432,14 +477,14 @@ pub fn reconcile_history_tombstones(
 /// path can't drift from the auto-merge apply path's CRDT or its
 /// attachment-pool handling:
 ///
-/// 1. Union both sides' `keys.history_tombstones.v1` lists
-///    (`union_history_tombstones`) and compact to the filter set
-///    (`tombstone_set`).
+/// 1. Union both sides' `keys.history_tombstones.v2` lists
+///    (`union_history_tombstones`) and take the deleted versions
+///    (`RemovedVersions`).
 /// 2. Rebind the peer's history records into `base_binaries` via the crate's
 ///    `BinaryPoolRemap` (content-dedup'd), importing any peer-only attachment
 ///    bytes — exactly as `build_merged_entry` does for an auto-merge.
 /// 3. Merge the two histories losslessly with `merge_histories`, which drops
-///    every record the tombstone set covers.
+///    every deleted version.
 /// 4. Write the unioned tombstone list back to `entry.custom_data`.
 ///
 /// `base_binaries` is the pool `entry.history` references; it is **grown in
@@ -462,7 +507,7 @@ pub fn reconcile_history_tombstones(
 /// # Errors
 ///
 /// Returns [`TombstoneError::Parse`] if either side already carries a
-/// malformed `keys.history_tombstones.v1` value.
+/// malformed `keys.history_tombstones.v2` value.
 pub fn fold_entry_history(
     entry: &mut Entry,
     peer: &Entry,
@@ -472,7 +517,7 @@ pub fn fold_entry_history(
     let local_ts = parse_tombstones(&entry.custom_data)?;
     let peer_ts = parse_tombstones(&peer.custom_data)?;
     let unioned_ts = union_history_tombstones(&local_ts, &peer_ts);
-    let ts_set = tombstone_set(&unioned_ts);
+    let removed = RemovedVersions::among(&unioned_ts);
 
     // Rebind the peer's history into the base pool before merging so the
     // combined output carries only base-pool ref_ids, importing any peer-only
@@ -497,7 +542,7 @@ pub fn fold_entry_history(
             current_binaries: peer_binaries,
         },
         base_binaries,
-        &ts_set,
+        &removed,
     );
 
     // Changed if the snapshot *sequence* differs: a record added or pruned,
@@ -530,7 +575,7 @@ pub fn fold_entry_history(
 // ---------------------------------------------------------------------------
 
 pub(crate) mod hex_array_32 {
-    use serde::{Deserialize, Deserializer, Serializer};
+    use serde::Serializer;
 
     pub(crate) fn serialize<S: Serializer>(bytes: &[u8; 32], ser: S) -> Result<S::Ok, S::Error> {
         use std::fmt::Write as _;
@@ -540,11 +585,6 @@ pub(crate) mod hex_array_32 {
             write!(s, "{b:02x}").expect("write to String is infallible");
         }
         ser.serialize_str(&s)
-    }
-
-    pub(crate) fn deserialize<'de, D: Deserializer<'de>>(de: D) -> Result<[u8; 32], D::Error> {
-        let s = String::deserialize(de)?;
-        decode_32(&s).map_err(serde::de::Error::custom)
     }
 
     pub(crate) fn decode_32(s: &str) -> Result<[u8; 32], String> {
@@ -609,69 +649,67 @@ mod tests {
         Utc.with_ymd_and_hms(year, month, day, 0, 0, 0).unwrap()
     }
 
+    fn tombstone(mtime: Option<DateTime<Utc>>, n: u8, kind: TombstoneKind) -> HistoryTombstone {
+        HistoryTombstone {
+            mtime,
+            fingerprint: fingerprint(&fixed_hash(n)),
+            kind,
+        }
+    }
+
+    use TombstoneKind::{Removed, Trimmed};
+
     #[test]
-    fn a_tie_settles_on_one_reason_in_either_order() {
-        let history = |reason| HistoryTombstone {
-            mtime: Some(ts(2026, 1, 15)),
-            hash: fixed_hash(1),
-            at: ts(2026, 5, 24),
-            by: None,
-            reason,
-        };
-        // Between two specific reasons the one whose stored name sorts
-        // first (`conflict_cleanup` < `quota_trim`) wins.
-        for (winner, loser) in [
-            (TombstoneReason::QuotaTrim, TombstoneReason::Other),
-            (TombstoneReason::ConflictCleanup, TombstoneReason::QuotaTrim),
+    fn a_version_deleted_on_either_side_is_deleted() {
+        let when = Some(ts(2026, 1, 15));
+        for (a, b, expected) in [
+            (Removed, Trimmed, Removed),
+            (Trimmed, Removed, Removed),
+            (Trimmed, Trimmed, Trimmed),
         ] {
-            for (a, b) in [(winner, loser), (loser, winner)] {
-                let h = union_history_tombstones(&[history(a)], &[history(b)]);
-                assert_eq!(h[0].reason, winner);
-            }
+            let unioned =
+                union_history_tombstones(&[tombstone(when, 1, a)], &[tombstone(when, 1, b)]);
+            assert_eq!(unioned, [tombstone(when, 1, expected)]);
         }
     }
 
     #[test]
-    fn a_reason_this_version_does_not_know_reads_as_other() {
+    fn a_list_survives_storage_at_about_34_bytes_each() {
+        let list: Vec<HistoryTombstone> = (0..100)
+            .map(|n| {
+                let when = (n != 0).then(|| ts(2026, 1, 15));
+                tombstone(when, n, if n % 2 == 0 { Removed } else { Trimmed })
+            })
+            .collect();
         let mut cd: Vec<CustomDataItem> = Vec::new();
-        let tombstones = vec![HistoryTombstone {
-            mtime: Some(ts(2026, 1, 15)),
-            hash: fixed_hash(0xab),
-            at: ts(2026, 5, 24),
-            by: None,
-            reason: TombstoneReason::UserDelete,
-        }];
-        write_tombstones_to_custom_data(&mut cd, &tombstones, None);
-        cd[0].value = cd[0].value.replace("user_delete", "a_future_reason");
-        let parsed = parse_tombstones(&cd).expect("an unknown reason still parses");
-        assert_eq!(parsed[0].reason, TombstoneReason::Other);
-        assert_eq!(
-            (parsed[0].mtime, parsed[0].hash),
-            (tombstones[0].mtime, tombstones[0].hash)
-        );
+        write_tombstones_to_custom_data(&mut cd, &list, Some(ts(2026, 5, 24)));
+        assert_eq!(cd.len(), 1);
+        assert!(cd[0].value.len() < 3_500, "{} bytes", cd[0].value.len());
+        let sorted = |list: &[HistoryTombstone]| union_history_tombstones(list, &[]);
+        assert_eq!(sorted(&parse_tombstones(&cd).unwrap()), sorted(&list));
     }
 
     #[test]
-    fn roundtrip_json_through_custom_data() {
-        let tombstones = vec![HistoryTombstone {
-            mtime: Some(ts(2026, 1, 15)),
-            hash: fixed_hash(0xab),
-            at: ts(2026, 5, 24),
-            by: Some(fixed_hash(0xff)),
-            reason: TombstoneReason::UserDelete,
-        }];
-        let mut cd: Vec<CustomDataItem> = Vec::new();
-        write_tombstones_to_custom_data(&mut cd, &tombstones, Some(ts(2026, 5, 24)));
-        assert_eq!(cd.len(), 1);
-        let parsed = parse_tombstones(&cd).unwrap();
-        assert_eq!(parsed, tombstones);
+    fn a_list_this_version_cannot_read_is_an_error_not_a_shorter_list() {
+        let good = "1768435200:AAAAAAAAAAAAAAAAAAAAAA";
+        for value in [
+            "not a list".to_owned(),
+            format!(r#"{{"trimmed":"{good}","a_future_kind":"{good}"}}"#),
+            r#"{"trimmed":"1768435200"}"#.to_owned(),
+            r#"{"trimmed":"yesterday:AAAAAAAAAAAAAAAAAAAAAA"}"#.to_owned(),
+            r#"{"trimmed":"1768435200:AAAA"}"#.to_owned(),
+        ] {
+            let key = TOMBSTONE_CUSTOM_DATA_KEY.to_string();
+            let cd = [CustomDataItem::new(key, value.clone(), None)];
+            assert!(parse_tombstones(&cd).is_err(), "{value}");
+        }
     }
 
     #[test]
     fn empty_list_removes_the_key() {
         let mut cd = vec![CustomDataItem::new(
             TOMBSTONE_CUSTOM_DATA_KEY.to_string(),
-            "[]".to_string(),
+            "{}".to_string(),
             None,
         )];
         write_tombstones_to_custom_data(&mut cd, &[], Some(ts(2026, 5, 24)));
@@ -689,66 +727,6 @@ mod tests {
             None,
         )];
         assert_eq!(parse_tombstones(&cd).unwrap().len(), 0);
-    }
-
-    #[test]
-    fn union_prefers_earlier_at_when_keys_collide() {
-        let early = HistoryTombstone {
-            mtime: Some(ts(2026, 1, 1)),
-            hash: fixed_hash(1),
-            at: ts(2026, 2, 1),
-            by: None,
-            reason: TombstoneReason::UserDelete,
-        };
-        let later = HistoryTombstone {
-            mtime: Some(ts(2026, 1, 1)),
-            hash: fixed_hash(1),
-            at: ts(2026, 3, 1),
-            by: None,
-            reason: TombstoneReason::ConflictCleanup,
-        };
-        let unioned =
-            union_history_tombstones(std::slice::from_ref(&later), std::slice::from_ref(&early));
-        assert_eq!(unioned.len(), 1);
-        assert_eq!(unioned[0].at, ts(2026, 2, 1));
-        assert_eq!(unioned[0].reason, TombstoneReason::UserDelete);
-    }
-
-    #[test]
-    fn union_deduplicates_distinct_entries_then_sorts() {
-        let a = HistoryTombstone {
-            mtime: Some(ts(2026, 1, 1)),
-            hash: fixed_hash(1),
-            at: ts(2026, 2, 1),
-            by: None,
-            reason: TombstoneReason::UserDelete,
-        };
-        let b = HistoryTombstone {
-            mtime: Some(ts(2026, 1, 2)),
-            hash: fixed_hash(2),
-            at: ts(2026, 2, 2),
-            by: None,
-            reason: TombstoneReason::UserDelete,
-        };
-        let unioned = union_history_tombstones(std::slice::from_ref(&b), std::slice::from_ref(&a));
-        assert_eq!(unioned.len(), 2);
-        assert_eq!(unioned[0].mtime, Some(ts(2026, 1, 1)));
-        assert_eq!(unioned[1].mtime, Some(ts(2026, 1, 2)));
-    }
-
-    #[test]
-    fn null_mtime_round_trips() {
-        let tombstones = vec![HistoryTombstone {
-            mtime: None,
-            hash: fixed_hash(0x33),
-            at: ts(2026, 5, 24),
-            by: None,
-            reason: TombstoneReason::UserDelete,
-        }];
-        let mut cd: Vec<CustomDataItem> = Vec::new();
-        write_tombstones_to_custom_data(&mut cd, &tombstones, Some(ts(2026, 5, 24)));
-        let parsed = parse_tombstones(&cd).unwrap();
-        assert_eq!(parsed[0].mtime, None);
     }
 
     // ---- fold_entry_history -------------------------------------------------
@@ -897,13 +875,7 @@ mod tests {
         let b = snap("b", 3);
         let mut base = entry_with_history(vec![snap("a", 1), b.clone()]);
         let mut peer = entry_with_history(vec![snap("a", 1)]);
-        let tombstone = HistoryTombstone {
-            mtime: b.times.last_modification_time,
-            hash: entry_content_hash(&b, &[]),
-            at: ts(2026, 6, 1),
-            by: None,
-            reason: TombstoneReason::UserDelete,
-        };
+        let tombstone = HistoryTombstone::of(&b, &[], Removed);
         write_tombstones_to_custom_data(&mut peer.custom_data, &[tombstone], None);
 
         let mut base_pool: Vec<Binary> = Vec::new();

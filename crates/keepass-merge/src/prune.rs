@@ -3,8 +3,9 @@
 //! Bridge between `keepass-core`'s `Meta::history_max_items` /
 //! `Meta::history_max_size` budgets and this crate's tombstone
 //! mechanism: when a record is dropped to fit a budget, leave a
-//! tombstone behind so the deletion survives subsequent merges with
-//! peers that hadn't truncated yet.
+//! tombstone behind, so the entry still knows it went through that
+//! version when it meets a copy that is still on it. A copy whose budget
+//! has room for the record keeps it, and gives it back.
 //!
 //! Why this lives here rather than in `keepass-core`: writing the
 //! tombstone JSON requires `serde_json`, which `keepass-core`
@@ -19,16 +20,14 @@ use chrono::{DateTime, Utc};
 use keepass_core::kdbx::compute_history_drop_count;
 use keepass_core::model::{Binary, Entry};
 
-use crate::hash::entry_content_hash;
 use crate::tombstone::{
-    HistoryTombstone, TombstoneError, TombstoneReason, parse_tombstones, union_history_tombstones,
+    HistoryTombstone, TombstoneError, TombstoneKind, parse_tombstones, union_history_tombstones,
     write_tombstones_to_custom_data,
 };
 
 /// Apply `max_items` / `max_size` budgets to `entry.history`,
-/// writing a [`HistoryTombstone`] for every dropped record so the
-/// deletion survives subsequent merges with peers that hadn't yet
-/// truncated.
+/// writing a [`TombstoneKind::Trimmed`] tombstone for every dropped
+/// record, so a merge can still tell that the entry went through it.
 ///
 /// *Which* records the budgets drop is decided by
 /// [`keepass_core::kdbx::compute_history_drop_count`] — the same
@@ -43,15 +42,13 @@ use crate::tombstone::{
 /// # Errors
 ///
 /// Returns [`TombstoneError::Parse`] only if the entry already has
-/// a malformed `keys.history_tombstones.v1` value. A fresh entry
+/// a malformed `keys.history_tombstones.v2` value. A fresh entry
 /// never errors.
 pub fn prune_history_with_tombstones(
     entry: &mut Entry,
     max_items: i32,
     max_size: i64,
     binaries: &[Binary],
-    reason: TombstoneReason,
-    by: Option<[u8; 32]>,
     now: DateTime<Utc>,
 ) -> Result<usize, TombstoneError> {
     let dropped = drain_history_over_budget(&mut entry.history, max_items, max_size);
@@ -71,13 +68,7 @@ pub fn prune_history_with_tombstones(
     };
     let new_tombstones: Vec<HistoryTombstone> = dropped
         .iter()
-        .map(|h| HistoryTombstone {
-            mtime: h.times.last_modification_time,
-            hash: entry_content_hash(h, binaries),
-            at: now,
-            by,
-            reason,
-        })
+        .map(|h| HistoryTombstone::of(h, binaries, TombstoneKind::Trimmed))
         .collect();
     let combined = union_history_tombstones(&existing, &new_tombstones);
     write_tombstones_to_custom_data(&mut entry.custom_data, &combined, Some(now));
@@ -96,12 +87,10 @@ pub fn prune_history_with_tombstones(
 /// when the caller needs the dropped records themselves;
 /// [`prune_history_with_tombstones`] is built on it.
 ///
-/// This writes **no** tombstones. In a vault that syncs with peers, a
-/// dropped record a peer still holds comes back on the next merge
-/// unless the caller tombstones it, or the peer is certain to drop it
-/// under the same budget. When in doubt, use
-/// [`prune_history_with_tombstones`], which tombstones every record it
-/// drops.
+/// This writes **no** tombstones, so the entry forgets it went through
+/// the dropped versions: a copy still on one of them then looks like it
+/// changed the entry itself. Unless the caller notes them, use
+/// [`prune_history_with_tombstones`].
 ///
 /// A negative budget is unlimited, as in the format. Returns an
 /// empty vector, leaving `history` untouched, when it already fits.
@@ -152,16 +141,7 @@ mod tests {
     #[test]
     fn no_budget_means_no_pruning() {
         let mut e = entry_with_history(5);
-        let pruned = prune_history_with_tombstones(
-            &mut e,
-            -1,
-            -1,
-            &[],
-            TombstoneReason::QuotaTrim,
-            None,
-            now(),
-        )
-        .unwrap();
+        let pruned = prune_history_with_tombstones(&mut e, -1, -1, &[], now()).unwrap();
         assert_eq!(pruned, 0);
         assert_eq!(e.history.len(), 5);
     }
@@ -169,26 +149,8 @@ mod tests {
     #[test]
     fn under_budget_is_idempotent_noop() {
         let mut e = entry_with_history(3);
-        let first = prune_history_with_tombstones(
-            &mut e,
-            10,
-            -1,
-            &[],
-            TombstoneReason::QuotaTrim,
-            None,
-            now(),
-        )
-        .unwrap();
-        let second = prune_history_with_tombstones(
-            &mut e,
-            10,
-            -1,
-            &[],
-            TombstoneReason::QuotaTrim,
-            None,
-            now(),
-        )
-        .unwrap();
+        let first = prune_history_with_tombstones(&mut e, 10, -1, &[], now()).unwrap();
+        let second = prune_history_with_tombstones(&mut e, 10, -1, &[], now()).unwrap();
         assert_eq!(first, 0);
         assert_eq!(second, 0);
         assert_eq!(e.history.len(), 3);
@@ -198,16 +160,7 @@ mod tests {
     #[test]
     fn max_items_drops_oldest_first() {
         let mut e = entry_with_history(5);
-        let pruned = prune_history_with_tombstones(
-            &mut e,
-            2,
-            -1,
-            &[],
-            TombstoneReason::QuotaTrim,
-            None,
-            now(),
-        )
-        .unwrap();
+        let pruned = prune_history_with_tombstones(&mut e, 2, -1, &[], now()).unwrap();
         assert_eq!(pruned, 3);
         assert_eq!(e.history.len(), 2);
         let surviving_titles: Vec<&str> = e.history.iter().map(|h| h.title.as_str()).collect();
@@ -215,24 +168,14 @@ mod tests {
         // Three tombstones for the three dropped records.
         let ts = parse_tombstones(&e.custom_data).unwrap();
         assert_eq!(ts.len(), 3);
-        assert!(ts.iter().all(|t| t.reason == TombstoneReason::QuotaTrim));
+        assert!(ts.iter().all(|t| t.kind == TombstoneKind::Trimmed));
     }
 
     #[test]
     fn prune_is_idempotent_after_oversize_call() {
         let mut e = entry_with_history(5);
-        prune_history_with_tombstones(&mut e, 2, -1, &[], TombstoneReason::QuotaTrim, None, now())
-            .unwrap();
-        let again = prune_history_with_tombstones(
-            &mut e,
-            2,
-            -1,
-            &[],
-            TombstoneReason::QuotaTrim,
-            None,
-            now(),
-        )
-        .unwrap();
+        prune_history_with_tombstones(&mut e, 2, -1, &[], now()).unwrap();
+        let again = prune_history_with_tombstones(&mut e, 2, -1, &[], now()).unwrap();
         assert_eq!(again, 0);
         // Tombstone list should still be 3 — re-running with the same
         // budget doesn't double up.
@@ -243,8 +186,7 @@ mod tests {
     #[test]
     fn dropping_zero_records_writes_no_tombstone_key() {
         let mut e = entry_with_history(3);
-        prune_history_with_tombstones(&mut e, 10, -1, &[], TombstoneReason::QuotaTrim, None, now())
-            .unwrap();
+        prune_history_with_tombstones(&mut e, 10, -1, &[], now()).unwrap();
         assert!(
             !e.custom_data
                 .iter()
@@ -297,15 +239,7 @@ mod tests {
             None,
         ));
         let before = e.clone();
-        let result = prune_history_with_tombstones(
-            &mut e,
-            2,
-            -1,
-            &[],
-            TombstoneReason::QuotaTrim,
-            None,
-            now(),
-        );
+        let result = prune_history_with_tombstones(&mut e, 2, -1, &[], now());
         assert!(matches!(result, Err(TombstoneError::Parse(_))));
         assert_eq!(e, before);
     }
@@ -316,16 +250,7 @@ mod tests {
         // "vN") = 202 bytes. 5 entries → 1010 bytes total. A cap of
         // 500 bytes should drop the 3 oldest (leaving 2 × 202 = 404).
         let mut e = entry_with_history(5);
-        let pruned = prune_history_with_tombstones(
-            &mut e,
-            -1,
-            500,
-            &[],
-            TombstoneReason::QuotaTrim,
-            None,
-            now(),
-        )
-        .unwrap();
+        let pruned = prune_history_with_tombstones(&mut e, -1, 500, &[], now()).unwrap();
         assert_eq!(pruned, 3);
         assert_eq!(e.history.len(), 2);
     }

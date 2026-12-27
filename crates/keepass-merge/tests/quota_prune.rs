@@ -7,9 +7,7 @@
 
 use chrono::{TimeZone, Utc};
 use keepass_core::model::{Entry, EntryId, GroupId, Timestamps, Vault};
-use keepass_merge::{
-    Resolution, TombstoneReason, apply_merge, merge, prune_history_with_tombstones,
-};
+use keepass_merge::{Resolution, apply_merge, merge, prune_history_with_tombstones};
 use uuid::Uuid;
 
 fn ts(year: i32, month: u32, day: u32) -> chrono::DateTime<Utc> {
@@ -40,11 +38,11 @@ fn vault_with_history(history_titles: &[&str]) -> Vault {
 }
 
 #[test]
-fn pruned_records_dont_resurrect_after_sync_with_unaware_peer() {
+fn a_trim_on_one_copy_drops_nothing_from_another() {
     // Local: pruned down to 2 history items (the latest two).
     // Remote: still has the full 5 history items (hasn't pruned).
-    // After merge: local must keep its 2; the older 3 must not be
-    // resurrected from remote even though remote still has them.
+    // Whichever merges the other in, each keeps what it had: one copy's
+    // limit is no reason to drop a version another still has.
     let titles_full = ["v0", "v1", "v2", "v3", "v4"];
     let mut local = vault_with_history(&titles_full);
     let remote = vault_with_history(&titles_full);
@@ -55,31 +53,25 @@ fn pruned_records_dont_resurrect_after_sync_with_unaware_peer() {
         2,
         -1,
         &[],
-        TombstoneReason::QuotaTrim,
-        None,
         ts(2026, 5, 24),
     )
     .expect("prune");
     assert_eq!(pruned, 3);
     assert_eq!(local.root.entries[0].history.len(), 2);
 
-    // Now merge against the un-pruned remote.
-    let outcome = merge(&local, &remote).expect("merge");
-    apply_merge(&mut local, &remote, &outcome, &Resolution::default()).expect("apply");
-
-    // The merged local must still have only the 2 newest history
-    // entries — the 3 oldest must stay pruned despite remote still
-    // holding them.
-    let merged_titles: Vec<&str> = local.root.entries[0]
-        .history
-        .iter()
-        .map(|h| h.title.as_str())
-        .collect();
-    assert_eq!(
-        merged_titles,
-        vec!["v3", "v4"],
-        "quota-pruned records must not resurrect from an unaware peer"
-    );
+    for (mut into, from, kept) in [
+        (local.clone(), &remote, &titles_full[3..]),
+        (remote.clone(), &local, &titles_full[..]),
+    ] {
+        let outcome = merge(&into, from).expect("merge");
+        apply_merge(&mut into, from, &outcome, &Resolution::default()).expect("apply");
+        let merged_titles: Vec<&str> = into.root.entries[0]
+            .history
+            .iter()
+            .map(|h| h.title.as_str())
+            .collect();
+        assert_eq!(merged_titles, kept);
+    }
 }
 
 #[test]
@@ -109,8 +101,6 @@ fn a_zero_history_cap_on_one_copy_does_not_trim_the_other_copys_history() {
             max_items,
             max_size,
             &[],
-            TombstoneReason::QuotaTrim,
-            None,
             ts(2026, 5, 24),
         )
         .expect("prune");

@@ -10,7 +10,7 @@
 use chrono::{DateTime, TimeZone, Utc};
 use keepass_core::model::{Attachment, Binary, Entry, EntryId, GroupId, Vault};
 use keepass_merge::{
-    AttachmentChange, Classification, Granularity, Resolution, TombstoneReason,
+    AttachmentChange, Classification, Granularity, Resolution, TombstoneKind,
     add_history_tombstone, apply_merge, classify, merge,
 };
 use uuid::Uuid;
@@ -46,17 +46,13 @@ fn edited(e: &Entry, day: u32, change: impl FnOnce(&mut Entry)) -> Entry {
     next
 }
 
-fn with_version_deleted(mut e: Entry, index: usize) -> Entry {
+fn with_version_deleted(e: Entry, index: usize) -> Entry {
+    without_version(e, index, TombstoneKind::Removed)
+}
+
+fn without_version(mut e: Entry, index: usize, kind: TombstoneKind) -> Entry {
     let version = e.history[index].clone();
-    add_history_tombstone(
-        &mut e,
-        &version,
-        &pool(),
-        TombstoneReason::UserDelete,
-        None,
-        at(28),
-    )
-    .unwrap();
+    add_history_tombstone(&mut e, &version, &pool(), kind, at(28)).unwrap();
     e
 }
 
@@ -84,10 +80,15 @@ fn content(e: &Entry) -> (String, String, Vec<String>) {
 
 /// `edited` replaced version 2, which `stale` is on (or, edited since, holds
 /// in its history). Asserts that the merge comes out as `expected` both ways
-/// round, whether or not version 2 was deleted.
+/// round, whether version 2 was kept, deleted or trimmed.
 fn assert_merges_to(stale: &Entry, edited: &Entry, expected: &Entry) {
     let deleted = with_version_deleted(edited.clone(), 1);
-    for (case, edited) in [("kept", edited), ("deleted", &deleted)] {
+    let trimmed = without_version(edited.clone(), 1, TombstoneKind::Trimmed);
+    for (case, edited) in [
+        ("kept", edited),
+        ("deleted", &deleted),
+        ("trimmed", &trimmed),
+    ] {
         assert_eq!(
             content(&merged(edited, stale)),
             content(expected),
@@ -203,8 +204,7 @@ fn the_deleted_version_is_known_whatever_its_attachments_flags() {
             &mut deleted,
             &version,
             &pool(deleted_as),
-            TombstoneReason::UserDelete,
-            None,
+            TombstoneKind::Removed,
             at(28),
         )
         .unwrap();

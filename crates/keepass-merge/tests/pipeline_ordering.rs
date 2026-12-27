@@ -13,7 +13,7 @@
 use chrono::{TimeZone, Utc};
 use keepass_core::model::{Binary, Entry, EntryId, Group, GroupId, Timestamps, Vault};
 use keepass_merge::{
-    Resolution, TombstoneReason, add_history_tombstone, apply_merge, merge, parse_tombstones,
+    Resolution, TombstoneKind, add_history_tombstone, apply_merge, merge, parse_tombstones,
 };
 use uuid::Uuid;
 
@@ -64,15 +64,8 @@ fn history_tombstone_survives_concurrent_entry_reparent() {
     };
     let mut deleting = holding((2026, 3, 1));
     let now = ts(2026, 3, 15);
-    add_history_tombstone(
-        &mut deleting,
-        &old,
-        &[],
-        TombstoneReason::UserDelete,
-        None,
-        now,
-    )
-    .expect("tombstone");
+    add_history_tombstone(&mut deleting, &old, &[], TombstoneKind::Removed, now)
+        .expect("tombstone");
     let vault = |entry: Entry, under: u128| {
         let mut groups = [empty_group(group_a, "A"), empty_group(group_b, "B")];
         for group in &mut groups {

@@ -12,7 +12,7 @@ use chrono::{TimeZone, Utc};
 use keepass_core::model::{CustomDataItem, Entry, EntryId, GroupId, Timestamps, Vault};
 use keepass_merge::{
     Classification, Granularity, HistoryTombstone, ParkConflictsConfig, Resolution,
-    TOMBSTONE_CUSTOM_DATA_KEY, TombstoneReason, add_history_tombstone, apply_merge,
+    TOMBSTONE_CUSTOM_DATA_KEY, TombstoneKind, add_history_tombstone, apply_merge,
     apply_merge_park_conflicts, classify, merge, parse_tombstones, reconcile_history_tombstones,
 };
 use uuid::Uuid;
@@ -136,8 +136,7 @@ fn deletion_propagates_via_tombstone() {
         first_entry_mut(&mut local),
         &c_snap,
         &[],
-        TombstoneReason::UserDelete,
-        None,
+        TombstoneKind::Removed,
         ts(2026, 5, 24),
     )
     .expect("add tombstone");
@@ -192,8 +191,7 @@ fn tombstones_themselves_merge_via_union() {
         first_entry_mut(&mut local),
         &c_snap,
         &[],
-        TombstoneReason::UserDelete,
-        None,
+        TombstoneKind::Removed,
         ts(2026, 5, 10),
     )
     .unwrap();
@@ -201,8 +199,7 @@ fn tombstones_themselves_merge_via_union() {
         first_entry_mut(&mut remote),
         &d_snap,
         &[],
-        TombstoneReason::UserDelete,
-        None,
+        TombstoneKind::Removed,
         ts(2026, 5, 11),
     )
     .unwrap();
@@ -270,8 +267,7 @@ fn unaware_resurrection_is_re_filtered() {
         first_entry_mut(&mut local),
         &c_snap,
         &[],
-        TombstoneReason::UserDelete,
-        None,
+        TombstoneKind::Removed,
         ts(2026, 5, 24),
     )
     .unwrap();
@@ -332,8 +328,7 @@ fn null_mtime_records_can_be_tombstoned() {
         first_entry_mut(&mut local),
         &untimed,
         &[],
-        TombstoneReason::UserDelete,
-        None,
+        TombstoneKind::Removed,
         ts(2026, 5, 24),
     )
     .unwrap();
@@ -363,8 +358,7 @@ fn custom_data_key_is_the_documented_one() {
         first_entry_mut(&mut local),
         &a_snap,
         &[],
-        TombstoneReason::UserDelete,
-        None,
+        TombstoneKind::Removed,
         ts(2026, 5, 24),
     )
     .unwrap();
@@ -405,8 +399,7 @@ fn reconcile_propagates_peer_deletion_and_is_idempotent() {
         &mut peer,
         &b_snap,
         &[],
-        TombstoneReason::UserDelete,
-        None,
+        TombstoneKind::Removed,
         ts(2026, 5, 24),
     )
     .unwrap();
@@ -459,8 +452,7 @@ fn reconcile_unions_independent_deletions_symmetrically() {
         &mut a,
         &b_snap,
         &[],
-        TombstoneReason::UserDelete,
-        None,
+        TombstoneKind::Removed,
         ts(2026, 5, 10),
     )
     .unwrap();
@@ -470,8 +462,7 @@ fn reconcile_unions_independent_deletions_symmetrically() {
         &mut b,
         &c_snap,
         &[],
-        TombstoneReason::UserDelete,
-        None,
+        TombstoneKind::Removed,
         ts(2026, 5, 11),
     )
     .unwrap();
@@ -509,8 +500,7 @@ fn reconcile_takes_no_tombstone_of_a_version_it_never_held() {
         &mut peer,
         &third,
         &[],
-        TombstoneReason::UserDelete,
-        None,
+        TombstoneKind::Removed,
         ts(2026, 6, 4),
     )
     .unwrap();
@@ -585,15 +575,8 @@ fn tombstoning_the_plain_twin_keeps_its_attachment_bearing_twin() {
     let bins = local.binaries.clone();
     let e = first_entry_mut(&mut local);
     let plain = e.history[0].clone();
-    add_history_tombstone(
-        e,
-        &plain,
-        &bins,
-        TombstoneReason::QuotaTrim,
-        None,
-        ts(2026, 5, 2),
-    )
-    .expect("tombstone");
+    add_history_tombstone(e, &plain, &bins, TombstoneKind::Removed, ts(2026, 5, 2))
+        .expect("tombstone");
     let remote = local.clone();
 
     let merged = merge_into(local, &remote);
@@ -610,15 +593,8 @@ fn tombstoning_the_attachment_bearing_twin_drops_it_in_the_pre_pass() {
     let bins = remote.binaries.clone();
     let e = first_entry_mut(&mut remote);
     let with_att = e.history[1].clone();
-    add_history_tombstone(
-        e,
-        &with_att,
-        &bins,
-        TombstoneReason::UserDelete,
-        None,
-        ts(2026, 5, 2),
-    )
-    .expect("tombstone");
+    add_history_tombstone(e, &with_att, &bins, TombstoneKind::Removed, ts(2026, 5, 2))
+        .expect("tombstone");
 
     let merged = merge_into(local, &remote);
     assert_eq!(attachment_counts(first_entry(&merged)), vec![0]);
@@ -671,8 +647,7 @@ fn a_tombstone_list_that_does_not_parse_is_left_as_it_was() {
                 first_entry_mut(readable_side),
                 &record,
                 &[],
-                TombstoneReason::UserDelete,
-                None,
+                TombstoneKind::Removed,
                 ts(2026, 5, 5),
             )
             .unwrap();
@@ -695,41 +670,5 @@ fn a_tombstone_list_that_does_not_parse_is_left_as_it_was() {
             // What the readable list removes is still removed.
             assert!(!history_titles(merged).contains(&"old"), "{case}");
         }
-    }
-}
-
-#[test]
-fn a_tombstone_with_a_reason_this_version_does_not_know_survives_and_applies() {
-    for unknown_on_local in [true, false] {
-        let case = format!("unknown on local: {unknown_on_local}");
-        let old = ("old", (2026, 5, 1));
-        let mut local = vault_with_entry(1, "a", (2026, 5, 2), &[old]);
-        let mut remote = vault_with_entry(1, "b", (2026, 5, 3), &[old, ("a", (2026, 5, 2))]);
-        let deleting = if unknown_on_local {
-            &mut local
-        } else {
-            &mut remote
-        };
-        let record = first_entry(deleting).history[0].clone();
-        add_history_tombstone(
-            first_entry_mut(deleting),
-            &record,
-            &[],
-            TombstoneReason::UserDelete,
-            None,
-            ts(2026, 5, 4),
-        )
-        .unwrap();
-        for item in &mut first_entry_mut(deleting).custom_data {
-            item.value = item.value.replace("user_delete", "a_future_reason");
-        }
-
-        let merged = merge_into(local, &remote);
-        let entry = first_entry(&merged);
-        assert!(!history_titles(entry).contains(&"old"), "{case}");
-        let tombstones = parse_tombstones(&entry.custom_data).expect("parses");
-        assert_eq!(tombstones.len(), 1, "{case}");
-        assert_eq!(tombstones[0].mtime, Some(ts(2026, 5, 1)), "{case}");
-        assert_eq!(tombstones[0].reason, TombstoneReason::Other, "{case}");
     }
 }

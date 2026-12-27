@@ -20,8 +20,6 @@ use keepass_core::model::CustomDataItem;
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 
-use crate::tombstone::TombstoneReason;
-
 /// Read a JSON payload from the `<CustomData>` slot named `key`. Returns
 /// `T::default()` when the slot is absent — the common case for
 /// entries/vaults that never exercised the surface.
@@ -172,34 +170,9 @@ pub(crate) trait OrSetMember {
     fn origin(&self) -> Option<[u8; 32]>;
 }
 
-/// A tombstone record: an [`OrSetMember`] that says why it was issued.
-pub(crate) trait TombstoneMember: OrSetMember {
-    /// Why the record was issued.
-    fn reason(&self) -> TombstoneReason;
-}
-
-/// Earliest-issued-wins collision policy (history / attachment / tag
-/// tombstones): the earlier deletion event is the canonical one, so
-/// deletion-time provenance reflects when the user intent first
-/// occurred; an exact tie is broken by the lexicographically smaller
-/// `origin`, and then by the reason ([`TombstoneReason::tie_order`]):
-/// any specific reason over [`TombstoneReason::Other`], which is what a
-/// version that doesn't know a reason writes it back as, so one record
-/// held with the reason by one replica and as `Other` by another
-/// converges on the reason; and between two specific reasons, a fixed
-/// order every version agrees on. Returns `true` when `candidate` should
-/// displace `incumbent`.
-pub(crate) fn earliest_wins<T: TombstoneMember>(candidate: &T, incumbent: &T) -> bool {
-    (candidate.issued_at(), candidate.origin()) < (incumbent.issued_at(), incumbent.origin())
-        || ((candidate.issued_at(), candidate.origin())
-            == (incumbent.issued_at(), incumbent.origin())
-            && candidate.reason().tie_order() < incumbent.reason().tie_order())
-}
-
 /// Latest-issued-wins collision policy (conflict resolutions): the most
 /// recent decision is the one every peer must adopt; an exact tie is
-/// broken by the lexicographically larger `origin`. The mirror of
-/// [`earliest_wins`], kept beside it so the two directions can't drift.
+/// broken by the lexicographically larger `origin`.
 /// Returns `true` when `candidate` should displace `incumbent`.
 pub(crate) fn latest_wins<T: OrSetMember>(candidate: &T, incumbent: &T) -> bool {
     candidate.issued_at() > incumbent.issued_at()
