@@ -51,10 +51,11 @@ pub fn prune_history_with_tombstones(
     binaries: &[Binary],
     now: DateTime<Utc>,
 ) -> Result<usize, TombstoneError> {
-    let dropped = drain_history_over_budget(&mut entry.history, max_items, max_size);
-    if dropped.is_empty() {
+    let drop_count = compute_history_drop_count(&entry.history, max_items, max_size);
+    if drop_count == 0 {
         return Ok(0);
     }
+    let dropped: Vec<Entry> = entry.history.drain(..drop_count).collect();
 
     // Merge with whatever tombstones the entry already carries. An
     // unreadable list refuses the whole prune, so put the dropped
@@ -74,34 +75,6 @@ pub fn prune_history_with_tombstones(
     write_tombstones_to_custom_data(&mut entry.custom_data, &combined, Some(now));
 
     Ok(dropped.len())
-}
-
-/// Remove the oldest records from `history` until it fits the
-/// `max_items` / `max_size` budgets, and return the removed records,
-/// oldest first.
-///
-/// *Which* records go is decided by
-/// [`keepass_core::kdbx::compute_history_drop_count`], the rule the
-/// save path's own truncation uses, so anything that trims history
-/// through this function drops the same records a save would. Use it
-/// when the caller needs the dropped records themselves;
-/// [`prune_history_with_tombstones`] is built on it.
-///
-/// This writes **no** tombstones, so the entry forgets it went through
-/// the dropped versions: a copy still on one of them then looks like it
-/// changed the entry itself. Unless the caller notes them, use
-/// [`prune_history_with_tombstones`].
-///
-/// A negative budget is unlimited, as in the format. Returns an
-/// empty vector, leaving `history` untouched, when it already fits.
-#[must_use = "the dropped records are the reason to call this; to discard them, saving applies the same budgets"]
-pub fn drain_history_over_budget(
-    history: &mut Vec<Entry>,
-    max_items: i32,
-    max_size: i64,
-) -> Vec<Entry> {
-    let drop_count = compute_history_drop_count(history, max_items, max_size);
-    history.drain(..drop_count).collect()
 }
 
 // ---------------------------------------------------------------------------
@@ -193,41 +166,6 @@ mod tests {
                 .any(|cd| cd.key == crate::tombstone::TOMBSTONE_CUSTOM_DATA_KEY),
             "no-op prune must not write a tombstone custom_data key"
         );
-    }
-
-    fn titles(history: &[Entry]) -> Vec<&str> {
-        history.iter().map(|h| h.title.as_str()).collect()
-    }
-
-    #[test]
-    fn drain_over_budget_drops_nothing_when_within_budget() {
-        let mut e = entry_with_history(3);
-        assert_eq!(drain_history_over_budget(&mut e.history, -1, -1).len(), 0);
-        assert_eq!(drain_history_over_budget(&mut e.history, 3, -1).len(), 0);
-        assert_eq!(
-            drain_history_over_budget(&mut e.history, -1, 10_000).len(),
-            0
-        );
-        assert_eq!(titles(&e.history), ["v0", "v1", "v2"]);
-    }
-
-    #[test]
-    fn drain_over_budget_returns_oldest_past_the_count_cap() {
-        let mut e = entry_with_history(5);
-        let dropped = drain_history_over_budget(&mut e.history, 2, -1);
-        assert_eq!(titles(&dropped), ["v0", "v1", "v2"]);
-        assert_eq!(titles(&e.history), ["v3", "v4"]);
-    }
-
-    #[test]
-    fn drain_over_budget_returns_oldest_past_the_size_cap() {
-        // 5 records of 202 approximate bytes each (see
-        // `max_size_only_drops_oldest_until_within_budget`); a 500-byte
-        // cap keeps the newest 2.
-        let mut e = entry_with_history(5);
-        let dropped = drain_history_over_budget(&mut e.history, -1, 500);
-        assert_eq!(titles(&dropped), ["v0", "v1", "v2"]);
-        assert_eq!(titles(&e.history), ["v3", "v4"]);
     }
 
     #[test]

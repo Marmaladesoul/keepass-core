@@ -59,18 +59,17 @@ pub(crate) fn should_snapshot_now(
 /// This is the single source of truth for *which* history records a
 /// budget drops, and it is deliberately exported because more than
 /// one layer has to agree on that answer. The save path here drops
-/// the records outright. A layer that syncs a vault with peers has a
-/// harder job: it must leave a marker behind for each dropped record
-/// (a *tombstone*), or a peer that hasn't truncated yet will send
-/// the record back on the next merge and resurrect it. Those two
-/// sets must be identical — any record the save path drops but the
-/// sync layer did not tombstone comes back. Sharing this function
-/// makes that agreement structural rather than a matter of keeping
-/// two copies of the heuristic aligned by inspection.
+/// the records outright. A layer that syncs a vault with peers has more
+/// to do: it must note each dropped record (a *tombstone*), or a merge
+/// can't tell that the entry went through that version, and takes a
+/// peer still on it for one that changed the entry. Any record the save
+/// path drops and the sync layer didn't note is forgotten that way, so
+/// the two must agree; sharing this function makes that structural
+/// rather than a matter of keeping two copies of the heuristic aligned
+/// by inspection.
 ///
-/// (`keepass-merge`'s `drain_history_over_budget` is the in-workspace
-/// consumer; its `prune_history_with_tombstones` is built on it and
-/// does exactly this.)
+/// (`keepass-merge`'s `prune_history_with_tombstones` is the
+/// in-workspace consumer, and does exactly this.)
 #[must_use]
 pub fn compute_history_drop_count(history: &[Entry], max_items: i32, max_size: i64) -> usize {
     let mut drop_count: usize = 0;

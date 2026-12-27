@@ -112,17 +112,13 @@ pub(crate) struct Lineage<'a> {
 /// dereference `ref_id`s. Each side's current is hashed against its own
 /// [`Lineage::current_binaries`].
 ///
-/// `tombstones` is the unioned `(mtime, hash)` set from both sides'
-/// `keys.history_tombstones.v2` lists. Any record matching an entry in
-/// this set is left out of the output — that's the mechanism by which
-/// user-driven history deletions, quota truncations, and
-/// conflict-resolution cleanup all persist across merges. (A tombstoned
-/// record still orders the records around it, like a current.) Pass an
-/// empty set to recover the prior purely-additive behaviour.
+/// `removed` is the versions someone deleted, on either side. Any record of
+/// one is left out of the output, so a deletion persists across merges; a
+/// version only trimmed to fit a history limit is not among them, and is
+/// kept. (A deleted record still orders the records around it, like a
+/// current.) Pass an empty set for a purely additive merge.
 ///
-/// See `tombstone.rs` for the schema and the
-/// [`crate::tombstone::union_tombstones`] / [`crate::tombstone::tombstone_set`]
-/// helpers callers use to build the set.
+/// See [`crate::tombstone::RemovedVersions::among`], which makes the set.
 pub(crate) fn merge_histories(
     local: Lineage<'_>,
     remote: Lineage<'_>,
