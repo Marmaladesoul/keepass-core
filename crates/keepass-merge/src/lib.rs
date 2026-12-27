@@ -58,5 +58,6 @@ pub use crate::prune::{drain_history_over_budget, prune_history_with_tombstones}
 pub use crate::resolution::{AttachmentChoice, ConflictSide, DeleteEditChoice, Resolution};
 pub use crate::tombstone::{
     HistoryTombstone, TOMBSTONE_CUSTOM_DATA_KEY, TombstoneError, TombstoneKind,
-    add_history_tombstone, fold_entry_history, parse_tombstones, reconcile_history_tombstones,
+    add_history_tombstone, as_old_version, fold_entry_history, parse_tombstones,
+    reconcile_history_tombstones,
 };

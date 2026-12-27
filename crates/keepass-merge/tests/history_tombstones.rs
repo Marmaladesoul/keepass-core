@@ -672,3 +672,52 @@ fn a_tombstone_list_that_does_not_parse_is_left_as_it_was() {
         }
     }
 }
+
+#[test]
+fn an_old_version_a_merge_writes_carries_no_tombstone_list() {
+    let old = ("old", (2026, 5, 1));
+    let base = ("base", (2026, 5, 2));
+    // Remote edited, local edited, and both (each side kept in turn).
+    let cases = [
+        (("base", 2), ("b", 3)),
+        (("b", 3), ("base", 2)),
+        (("l", 3), ("r", 4)),
+        (("l", 4), ("r", 3)),
+    ];
+    for (local, remote) in cases {
+        let side = |(title, day): (&str, u32)| {
+            let history: &[_] = if title == "base" {
+                &[old]
+            } else {
+                &[old, base]
+            };
+            let mut v = vault_with_entry(1, title, (2026, 5, day), history);
+            let entry = first_entry_mut(&mut v);
+            let version = entry.history[0].clone();
+            add_history_tombstone(entry, &version, &[], TombstoneKind::Trimmed, ts(2026, 5, 5))
+                .unwrap();
+            v
+        };
+        let (mut merged, remote) = (side(local), side(remote));
+        let outcome = merge(&merged, &remote).expect("merge");
+        let mut resolution = Resolution::default();
+        for conflict in &outcome.entry_conflicts {
+            let choices = conflict
+                .field_deltas
+                .iter()
+                .map(|delta| (delta.key.clone(), keepass_merge::ConflictSide::Local))
+                .collect();
+            resolution
+                .entry_field_choices
+                .insert(conflict.entry_id, choices);
+        }
+        apply_merge(&mut merged, &remote, &outcome, &resolution).expect("apply");
+        let entry = first_entry(&merged);
+        assert_eq!(parse_tombstones(&entry.custom_data).unwrap().len(), 1);
+        assert_ne!(entry.history.len(), 0, "{local:?}: no old version to check");
+        for version in &entry.history {
+            let carried = slot(version, TOMBSTONE_CUSTOM_DATA_KEY);
+            assert!(carried.is_empty(), "{local:?}: in {}", version.title);
+        }
+    }
+}
