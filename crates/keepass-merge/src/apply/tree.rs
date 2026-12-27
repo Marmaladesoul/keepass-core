@@ -15,7 +15,8 @@ use crate::history_merge::{Lineage, merge_histories};
 use crate::or_set::{BothSlots, read_both_slots, settle_slot};
 use crate::time::{advance_only_max, conservative_edit_wins, later_wins, second_resolution};
 use crate::tombstone::{
-    RemovedVersions, TOMBSTONE_CUSTOM_DATA_KEY, TombstoneList, union_history_tombstones,
+    RemovedVersions, TOMBSTONE_CUSTOM_DATA_KEY, TombstoneList, as_old_version,
+    union_history_tombstones,
 };
 
 use super::in_local;
@@ -506,14 +507,9 @@ pub(super) fn build_merged_entry(
     // remote-side snapshot needs its attachment ref_ids translated
     // first; do that before we drop the mutable borrow on remap.
     let snapshot = match winner {
-        EntryWinner::Remote => {
-            let mut s = local.clone();
-            s.history.clear();
-            s
-        }
+        EntryWinner::Remote => as_old_version(local),
         EntryWinner::Local => {
-            let mut s = remote.clone();
-            s.history.clear();
+            let mut s = as_old_version(remote);
             remap.rebind(&mut s.attachments);
             s
         }

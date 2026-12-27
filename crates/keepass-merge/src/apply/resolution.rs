@@ -28,7 +28,8 @@ use crate::outcome::PerEntryPlan;
 use crate::resolution::{AttachmentChoice, ConflictSide, DeleteEditChoice};
 use crate::time::{later_wins, second_resolution};
 use crate::tombstone::{
-    RemovedVersions, TOMBSTONE_CUSTOM_DATA_KEY, TombstoneList, union_history_tombstones,
+    RemovedVersions, TOMBSTONE_CUSTOM_DATA_KEY, TombstoneList, as_old_version,
+    union_history_tombstones,
 };
 use crate::{MergeError, MergeOutcome, Resolution};
 
@@ -422,8 +423,7 @@ pub(super) fn build_resolved_entry(
     let rebound_remote_history = remap.rebound_history(&conflict.remote.history);
     // Rebind the remote *current* too (history cleared) so it can be added as
     // the rejected-side snapshot below in the local binary pool's ref space.
-    let mut remote_current = conflict.remote.clone();
-    remote_current.history.clear();
+    let remote_current = as_old_version(&conflict.remote);
     let rebound_remote_current = remap
         .rebound_history(std::slice::from_ref(&remote_current))
         .pop()
@@ -456,8 +456,7 @@ pub(super) fn build_resolved_entry(
         local_binaries,
         &removed,
     );
-    let mut local_current = conflict.local.clone();
-    local_current.history.clear();
+    let local_current = as_old_version(&conflict.local);
     keep_replaced_versions(
         &mut combined,
         &merged,

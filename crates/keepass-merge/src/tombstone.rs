@@ -369,6 +369,19 @@ pub fn add_history_tombstone(
     Ok(())
 }
 
+/// `entry` as it goes into a history: without its own history, and without
+/// its tombstone list. The list is about the entry, so only the live entry
+/// has one; a copy in every old version would store it many times over.
+#[must_use]
+pub fn as_old_version(entry: &Entry) -> Entry {
+    let mut version = entry.clone();
+    version.history.clear();
+    version
+        .custom_data
+        .retain(|item| item.key != TOMBSTONE_CUSTOM_DATA_KEY);
+    version
+}
+
 /// Propagate history-record deletions from a peer copy of the same
 /// entry onto `entry`, in place, where the two copies' versions haven't
 /// been merged: an entry whose conflict is held. (Once they are,
