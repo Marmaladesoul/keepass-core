@@ -40,13 +40,10 @@ use std::collections::BTreeSet;
 
 use chrono::{DateTime, TimeZone, Utc};
 use keepass_core::model::{
-    Attachment, Binary, CustomDataItem, CustomField, DeletedObject, Entry, EntryId, Group, GroupId,
-    Timestamps, Vault,
+    Attachment, Binary, CustomField, DeletedObject, Entry, EntryId, Group, GroupId, Timestamps,
+    Vault,
 };
-use keepass_merge::{
-    ATTACHMENT_TOMBSTONE_CUSTOM_DATA_KEY, AttachmentTombstone, ParkConflictsConfig,
-    TAG_STATE_CUSTOM_DATA_KEY, TagRemoval, TagState, apply_merge_park_conflicts, merge,
-};
+use keepass_merge::{ParkConflictsConfig, apply_merge_park_conflicts, merge};
 use rand::Rng;
 use rand::SeedableRng;
 use rand_chacha::ChaCha8Rng;
@@ -115,8 +112,7 @@ pub enum Op {
         tag: String,
         mtime: DateTime<Utc>,
     },
-    /// Tombstone a tag — drops it from tags and adds a `keys.tag_state.v1`
-    /// removal record.
+    /// Remove a tag from an entry's tag list (bumps entry mtime).
     RemoveTag {
         entry_id: u128,
         tag: String,
@@ -136,9 +132,7 @@ pub enum Op {
         bytes: Vec<u8>,
         mtime: DateTime<Utc>,
     },
-    /// Detach a file from an entry and add a
-    /// `keys.attachment_tombstones.v1` record so the detach sticks
-    /// across syncs.
+    /// Detach a file from an entry (bumps entry mtime).
     DetachFile {
         entry_id: u128,
         filename: String,
@@ -570,9 +564,6 @@ fn apply_op_to_vault(idx: usize, v: &mut Vault, op: Op) -> Result<(), SimError> 
         }),
         Op::RemoveTag { entry_id, tag, at } => with_entry_mut(&mut v.root, entry_id, idx, |e| {
             e.tags.retain(|t| t != &tag);
-            let mut state = parse_tag_state(&e.custom_data);
-            state.remove.insert(tag.clone(), TagRemoval::new(at));
-            write_tag_state(&mut e.custom_data, &state);
             e.times.last_modification_time = Some(at);
         }),
         Op::MoveEntry {
@@ -617,20 +608,7 @@ fn apply_op_to_vault(idx: usize, v: &mut Vault, op: Op) -> Result<(), SimError> 
             filename,
             at,
         } => with_entry_mut(&mut v.root, entry_id, idx, |e| {
-            let removed_hash = e
-                .attachments
-                .iter()
-                .find(|a| a.name == filename)
-                .and_then(|a| binary_hash_at(&e, &filename, a.ref_id));
             e.attachments.retain(|a| a.name != filename);
-            // Add an attachment tombstone if we found a payload to
-            // identify; otherwise the detach is unrecoverable from the
-            // sim's perspective.
-            if let Some(hash) = removed_hash {
-                let mut list = parse_attachment_tombstones(&e.custom_data);
-                list.push(AttachmentTombstone::new(filename, hash, at));
-                write_attachment_tombstones(&mut e.custom_data, &list);
-            }
             e.times.last_modification_time = Some(at);
         }),
         Op::AddGroup {
@@ -714,44 +692,6 @@ fn insert_binary(v: &mut Vault, bytes: &[u8]) -> usize {
     }
     v.binaries.push(Binary::new(bytes.to_vec(), false));
     v.binaries.len() - 1
-}
-
-fn binary_hash_at(e: &Entry, _filename: &str, ref_id: u32) -> Option<[u8; 32]> {
-    // Sim doesn't have the binary pool here; the caller looks up via
-    // `e.attachments`. We delegate the dereference to the caller — sim
-    // ops are best-effort so the hash may be `None` if the filename
-    // was already detached.
-    let _ = e;
-    let _ = ref_id;
-    None
-}
-
-fn parse_tag_state(cd: &[CustomDataItem]) -> TagState {
-    keepass_merge::parse_tag_state(cd).unwrap_or_default()
-}
-
-fn write_tag_state(cd: &mut Vec<CustomDataItem>, state: &TagState) {
-    cd.retain(|i| i.key != TAG_STATE_CUSTOM_DATA_KEY);
-    let json = serde_json::to_string(state).expect("ts serialize");
-    cd.push(CustomDataItem::new(
-        TAG_STATE_CUSTOM_DATA_KEY.to_string(),
-        json,
-        None,
-    ));
-}
-
-fn parse_attachment_tombstones(cd: &[CustomDataItem]) -> Vec<AttachmentTombstone> {
-    keepass_merge::parse_attachment_tombstones(cd).unwrap_or_default()
-}
-
-fn write_attachment_tombstones(cd: &mut Vec<CustomDataItem>, list: &[AttachmentTombstone]) {
-    cd.retain(|i| i.key != ATTACHMENT_TOMBSTONE_CUSTOM_DATA_KEY);
-    let json = serde_json::to_string(list).expect("att ts serialize");
-    cd.push(CustomDataItem::new(
-        ATTACHMENT_TOMBSTONE_CUSTOM_DATA_KEY.to_string(),
-        json,
-        None,
-    ));
 }
 
 // ---------------------------------------------------------------------------

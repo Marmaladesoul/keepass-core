@@ -55,8 +55,8 @@ mod resolution;
 mod tree;
 
 use resolution::{
-    apply_attachment_tombstones, apply_delete_edit_resolutions, apply_entry_conflict_resolutions,
-    apply_merged_tags, validate_resolution,
+    apply_delete_edit_resolutions, apply_entry_conflict_resolutions, apply_merged_tags,
+    validate_resolution,
 };
 use tree::{
     EntryWinner, apply_group_tree, build_merged_entry, materialize_group_tombstones,
@@ -88,10 +88,8 @@ pub(crate) fn in_local(id: GroupId, remote_root: GroupId, local_root: GroupId) -
 /// outcome's `entry_conflicts` and `delete_edit_conflicts` buckets
 /// are empty, an empty resolution is sufficient.
 ///
-/// An entry's history-tombstone, attachment-tombstone or tag-state list
-/// ([`crate::TOMBSTONE_CUSTOM_DATA_KEY`],
-/// [`crate::ATTACHMENT_TOMBSTONE_CUSTOM_DATA_KEY`],
-/// [`crate::TAG_STATE_CUSTOM_DATA_KEY`]) that doesn't parse on either
+/// An entry's history-tombstone list
+/// ([`crate::TOMBSTONE_CUSTOM_DATA_KEY`]) that doesn't parse on either
 /// side, corrupt or written by a newer version in a form this one can't
 /// read, doesn't fail the merge. It counts as empty, so what the other
 /// side's list removes is still removed, and that entry's list is left
@@ -130,14 +128,6 @@ pub fn apply_merge(
     // tombstone list would otherwise hit no bucket and never get
     // unioned.
     union_history_tombstones_across_entries(&mut local.root, remote, &local.binaries);
-    // Same shape, different surface: tag remove-tombstones
-    // (`keys.tag_state.v1`). The classifier excludes `<CustomData>`,
-    // so this pre-pass covers the entries that route to no bucket.
-    tree::union_tag_states_across_entries(&mut local.root, remote);
-    // Likewise for attachment detach-tombstones
-    // (`keys.attachment_tombstones.v1`). Reads from local.binaries
-    // before the BinaryPoolRemap split-borrow steals it.
-    tree::union_attachment_tombstones_across_entries(&mut local.root, remote, &local.binaries);
 
     // Split-borrow Vault fields so `BinaryPoolRemap` can hold
     // `&mut local.binaries` while the entry-mutation steps work on
@@ -188,8 +178,7 @@ pub fn apply_merge(
             icon,
             &mut remap,
         );
-        apply_merged_tags(&mut merged, outcome, *id, local_entry, remote_entry);
-        apply_attachment_tombstones(&mut merged, local_entry, remote_entry, &remap);
+        apply_merged_tags(&mut merged, outcome, *id);
         if let Some(slot) = local_root.entry_mut(*id) {
             *slot = merged;
         }
@@ -219,8 +208,7 @@ pub fn apply_merge(
             icon,
             &mut remap,
         );
-        apply_merged_tags(&mut merged, outcome, *id, local_entry, remote_entry);
-        apply_attachment_tombstones(&mut merged, local_entry, remote_entry, &remap);
+        apply_merged_tags(&mut merged, outcome, *id);
         if let Some(slot) = local_root.entry_mut(*id) {
             *slot = merged;
         }

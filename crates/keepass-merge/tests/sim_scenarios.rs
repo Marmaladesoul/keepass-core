@@ -142,10 +142,9 @@ fn three_peers_chained_pairwise_converges() {
 }
 
 #[test]
-fn tag_tombstone_propagates_through_sync() {
+fn a_tag_added_and_removed_converges() {
     // Peer-0 adds an entry with tag "archive", syncs to peer-1.
-    // Peer-0 removes "archive" via tombstone. Sync. Peer-1's entry
-    // should no longer carry "archive" and should hold the tombstone.
+    // Peer-0 removes "archive". Sync. The two agree.
     let mut sim = Sim::new(2, 4);
     let t0 = sim.next_clock();
     sim.apply(

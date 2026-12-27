@@ -10,16 +10,12 @@ use uuid::Uuid;
 
 use crate::binary_pool::BinaryPoolRemap;
 use crate::entry_merge::{AttachmentAutoResolution, Side};
-use crate::hash::{entry_content_hash, sha256};
+use crate::hash::entry_content_hash;
 use crate::history_merge::{Lineage, merge_histories};
 use crate::or_set::{BothSlots, read_both_slots, settle_slot};
-use crate::time::{
-    advance_only_max, conservative_edit_wins, later_wins, second_resolution, strictly_after,
-};
+use crate::time::{advance_only_max, conservative_edit_wins, later_wins, second_resolution};
 use crate::tombstone::{
-    ATTACHMENT_TOMBSTONE_CUSTOM_DATA_KEY, AttachmentTombstone, HistoryTombstone,
-    TAG_STATE_CUSTOM_DATA_KEY, TOMBSTONE_CUSTOM_DATA_KEY, TagState, tombstone_set,
-    union_history_tombstones,
+    HistoryTombstone, TOMBSTONE_CUSTOM_DATA_KEY, tombstone_set, union_history_tombstones,
 };
 
 use super::in_local;
@@ -689,128 +685,6 @@ pub(super) fn union_history_tombstones_across_entries(
         // is pure.
         if tombstones.parsed {
             crate::tombstone::write_tombstones_to_custom_data(
-                &mut entry.custom_data,
-                &unioned,
-                None,
-            );
-        }
-    }
-}
-
-/// Walk every entry present on both sides; union their
-/// attachment-tombstone lists into local in-place, and filter local's
-/// `attachments` against the result.
-///
-/// Same rationale as [`union_tag_states_across_entries`]: the
-/// entry-merge classifier excludes `<CustomData>` from its
-/// comparator, so an entry that differs *only* in its attachment-
-/// tombstone surface would route to no bucket and the tombstone state
-/// would never propagate. `local_binaries` is the local vault's
-/// binary pool — used to dereference each attachment's `ref_id` for
-/// hashing.
-pub(super) fn union_attachment_tombstones_across_entries(
-    local_root: &mut Group,
-    remote: &Vault,
-    local_binaries: &[Binary],
-) {
-    let remote_entries: HashMap<EntryId, &Entry> =
-        remote.root.iter_entries().map(|e| (e.id, e)).collect();
-    for entry in local_root.iter_entries_mut() {
-        let Some(&remote_entry) = remote_entries.get(&entry.id) else {
-            continue;
-        };
-        let tombstones: BothSlots<Vec<AttachmentTombstone>> = read_both_slots(
-            &entry.custom_data,
-            &remote_entry.custom_data,
-            ATTACHMENT_TOMBSTONE_CUSTOM_DATA_KEY,
-        );
-        if tombstones.local.is_empty() && tombstones.remote.is_empty() {
-            continue;
-        }
-        let unioned =
-            crate::tombstone::union_attachment_tombstones(&tombstones.local, &tombstones.remote);
-        let ts_set = crate::tombstone::attachment_tombstone_set(&unioned);
-        let local_mtime = entry.times.last_modification_time;
-        entry.attachments.retain(|att| {
-            let Some(bin) = local_binaries.get(att.ref_id as usize) else {
-                return true;
-            };
-            let hash = sha256(&bin.data);
-            let key = (att.name.clone(), hash);
-            if !ts_set.contains(&key) {
-                return true;
-            }
-            // Re-attach wins only when local's mtime is strictly newer
-            // than the tombstone's `at`. The pre-pass can't observe the
-            // remote side's mtime relative to remote's bytes — that
-            // case is covered by the per-bucket
-            // `apply_attachment_tombstones` after the bucket logic
-            // installs remote's bytes locally.
-            let rm_at = unioned
-                .iter()
-                .find(|t| t.filename == att.name && t.hash == hash)
-                .map(|t| t.at);
-            match rm_at {
-                Some(a) => strictly_after(local_mtime, a),
-                None => false,
-            }
-        });
-        // A list that didn't parse leaves local's as it was (see
-        // `BothSlots::parsed`).
-        if tombstones.parsed {
-            crate::tombstone::write_attachment_tombstones_to_custom_data(
-                &mut entry.custom_data,
-                &unioned,
-                None,
-            );
-        }
-    }
-}
-
-/// Walk every entry present on both sides; union their tag-state
-/// tombstones into local in-place, and filter local's `tags` against
-/// the result.
-///
-/// Same rationale as [`union_history_tombstones_across_entries`]:
-/// the entry-merge classifier excludes `<CustomData>` from its
-/// comparator, so an entry that differs *only* in its tag-state would
-/// route to no bucket and the tombstone surface would never propagate.
-/// This pass touches every both-sides-present entry regardless of
-/// bucket. Idempotent with the downstream bucket logic — the apply
-/// step re-reads tag-state on the entries it rebuilds.
-///
-/// Filter rule (the design notes §4): a tag is dropped when
-/// tombstoned and the holding side's `last_modification_time` is at
-/// or before the tombstone's `at`. An absent mtime can't beat a
-/// concrete tombstone — same conservative posture as the per-bucket
-/// filter in `apply::resolution::apply_merged_tags`.
-pub(super) fn union_tag_states_across_entries(local_root: &mut Group, remote: &Vault) {
-    let remote_entries: HashMap<EntryId, &Entry> =
-        remote.root.iter_entries().map(|e| (e.id, e)).collect();
-    for entry in local_root.iter_entries_mut() {
-        let Some(&remote_entry) = remote_entries.get(&entry.id) else {
-            continue;
-        };
-        let states: BothSlots<TagState> = read_both_slots(
-            &entry.custom_data,
-            &remote_entry.custom_data,
-            TAG_STATE_CUSTOM_DATA_KEY,
-        );
-        // Skip the rewrite when neither side has tag-state — the
-        // common case. Bare scan cost.
-        if states.local.is_empty() && states.remote.is_empty() {
-            continue;
-        }
-        let unioned = crate::tombstone::union_tag_states(&states.local, &states.remote);
-        let local_mtime = entry.times.last_modification_time;
-        entry.tags.retain(|tag| match unioned.remove.get(tag) {
-            None => true,
-            Some(rm) => strictly_after(local_mtime, rm.at),
-        });
-        // A state that didn't parse leaves local's as it was (see
-        // `BothSlots::parsed`).
-        if states.parsed {
-            crate::tombstone::write_tag_state_to_custom_data(
                 &mut entry.custom_data,
                 &unioned,
                 None,

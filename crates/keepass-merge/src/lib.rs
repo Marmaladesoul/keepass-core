@@ -57,8 +57,6 @@ pub use crate::outcome::MergeOutcome;
 pub use crate::prune::{drain_history_over_budget, prune_history_with_tombstones};
 pub use crate::resolution::{AttachmentChoice, ConflictSide, DeleteEditChoice, Resolution};
 pub use crate::tombstone::{
-    ATTACHMENT_TOMBSTONE_CUSTOM_DATA_KEY, AttachmentTombstone, HistoryTombstone,
-    TAG_STATE_CUSTOM_DATA_KEY, TOMBSTONE_CUSTOM_DATA_KEY, TagRemoval, TagState, TombstoneError,
-    TombstoneReason, add_history_tombstone, fold_entry_history, parse_attachment_tombstones,
-    parse_tag_state, parse_tombstones, reconcile_history_tombstones,
+    HistoryTombstone, TOMBSTONE_CUSTOM_DATA_KEY, TombstoneError, TombstoneReason,
+    add_history_tombstone, fold_entry_history, parse_tombstones, reconcile_history_tombstones,
 };
