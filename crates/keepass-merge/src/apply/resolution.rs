@@ -28,8 +28,7 @@ use crate::outcome::PerEntryPlan;
 use crate::resolution::{AttachmentChoice, ConflictSide, DeleteEditChoice};
 use crate::time::{later_wins, second_resolution};
 use crate::tombstone::{
-    HistoryTombstone, TOMBSTONE_CUSTOM_DATA_KEY, TombstoneSet, tombstone_set,
-    union_history_tombstones,
+    RemovedVersions, TOMBSTONE_CUSTOM_DATA_KEY, TombstoneList, union_history_tombstones,
 };
 use crate::{MergeError, MergeOutcome, Resolution};
 
@@ -436,13 +435,13 @@ pub(super) fn build_resolved_entry(
     // Union the two sides' history tombstones — same shape as
     // `build_merged_entry` in tree.rs: a list that doesn't parse reads
     // as empty, and the merged entry then keeps local's list as it was.
-    let tombstones: BothSlots<Vec<HistoryTombstone>> = read_both_slots(
+    let tombstones: BothSlots<TombstoneList> = read_both_slots(
         &conflict.local.custom_data,
         &conflict.remote.custom_data,
         TOMBSTONE_CUSTOM_DATA_KEY,
     );
-    let unioned_ts = union_history_tombstones(&tombstones.local, &tombstones.remote);
-    let ts_set = tombstone_set(&unioned_ts);
+    let unioned_ts = union_history_tombstones(&tombstones.local.0, &tombstones.remote.0);
+    let removed = RemovedVersions::among(&unioned_ts);
     let mut combined = merge_histories(
         Lineage {
             history: &conflict.local.history,
@@ -455,7 +454,7 @@ pub(super) fn build_resolved_entry(
             current_binaries: remap.remote_binaries(),
         },
         local_binaries,
-        &ts_set,
+        &removed,
     );
     let mut local_current = conflict.local.clone();
     local_current.history.clear();
@@ -464,7 +463,7 @@ pub(super) fn build_resolved_entry(
         &merged,
         [local_current, rebound_remote_current],
         local_binaries,
-        &ts_set,
+        &removed,
     );
     merged.history = combined;
     settle_slot(
@@ -472,7 +471,7 @@ pub(super) fn build_resolved_entry(
         &conflict.local.custom_data,
         TOMBSTONE_CUSTOM_DATA_KEY,
         tombstones.parsed,
-        &unioned_ts,
+        &TombstoneList(unioned_ts.clone()),
         unioned_ts.is_empty(),
     );
     merged
@@ -491,7 +490,7 @@ fn keep_replaced_versions(
     merged: &Entry,
     currents: [Entry; 2],
     local_binaries: &[Binary],
-    tombstones: &TombstoneSet,
+    removed: &RemovedVersions,
 ) {
     let merged_hash = entry_content_hash(merged, local_binaries);
     for snapshot in currents {
@@ -508,10 +507,7 @@ fn keep_replaced_versions(
         // KDBX round-trips would otherwise push a pre-merge snapshot alongside
         // its already-merged twin (Bug A history bloat — see `the design notes`).
         let snapshot_mtime = second_resolution(snapshot.times.last_modification_time);
-        if tombstones
-            .naming(&snapshot, snapshot_hash, local_binaries)
-            .is_some()
-        {
+        if removed.include(&snapshot, snapshot_hash, local_binaries) {
             continue;
         }
         let already_present = history.iter().any(|h| {

@@ -533,6 +533,7 @@ dependencies = [
 name = "keepass-merge"
 version = "0.0.0"
 dependencies = [
+ "base64",
  "chrono",
  "keepass-core",
  "proptest",

@@ -16,6 +16,8 @@ categories.workspace = true
 workspace = true
 
 [dependencies]
+# History tombstones are stored in base64 (keepass-core already uses it).
+base64 = "0.22"
 chrono = { version = "0.4", default-features = false, features = ["std", "clock", "serde"] }
 keepass-core = { path = "../keepass-core", version = "0.0.0" }
 serde = { version = "1", features = ["derive"] }

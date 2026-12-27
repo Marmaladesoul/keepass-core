@@ -113,7 +113,7 @@ pub(crate) struct Lineage<'a> {
 /// [`Lineage::current_binaries`].
 ///
 /// `tombstones` is the unioned `(mtime, hash)` set from both sides'
-/// `keys.history_tombstones.v1` lists. Any record matching an entry in
+/// `keys.history_tombstones.v2` lists. Any record matching an entry in
 /// this set is left out of the output — that's the mechanism by which
 /// user-driven history deletions, quota truncations, and
 /// conflict-resolution cleanup all persist across merges. (A tombstoned
@@ -127,7 +127,7 @@ pub(crate) fn merge_histories(
     local: Lineage<'_>,
     remote: Lineage<'_>,
     binaries: &[Binary],
-    tombstones: &crate::tombstone::TombstoneSet,
+    removed: &crate::tombstone::RemovedVersions,
 ) -> Vec<Entry> {
     // Group each side by mtime truncated to whole-second resolution
     // (`second_resolution`): the engine stamps mtimes in milliseconds
@@ -137,8 +137,8 @@ pub(crate) fn merge_histories(
     // those ms-vs-second twins so the content-hash dedup recognises them
     // as the same record — the "history bloat" fix for Bug A. The output
     // record keeps its full-precision mtime; only the key is coarsened.
-    let local_groups = group_by_second(local, binaries, tombstones);
-    let remote_groups = group_by_second(remote, binaries, tombstones);
+    let local_groups = group_by_second(local, binaries, removed);
+    let remote_groups = group_by_second(remote, binaries, removed);
 
     // Untimed records lead (`None` < `Some`), then ascending mtime —
     // `Option`'s natural `Ord` does both for us.
@@ -213,7 +213,7 @@ impl<'a> SecondGroup<'a> {
 fn group_by_second<'a>(
     side: Lineage<'a>,
     binaries: &[Binary],
-    tombstones: &crate::tombstone::TombstoneSet,
+    removed: &crate::tombstone::RemovedVersions,
 ) -> BTreeMap<Mtime, SecondGroup<'a>> {
     let history = side.history.iter().map(|h| (h, binaries, true));
     let current = std::iter::once((side.current, side.current_binaries, false));
@@ -221,7 +221,7 @@ fn group_by_second<'a>(
     for (entry, pool, in_history) in history.chain(current) {
         let hash = entry_content_hash(entry, pool);
         let mtime = second_resolution(entry.times.last_modification_time);
-        let emit = in_history && tombstones.naming(entry, hash, pool).is_none();
+        let emit = in_history && !removed.include(entry, hash, pool);
         by_second
             .entry(mtime)
             .or_default()
@@ -301,7 +301,7 @@ mod tests {
     use super::{Lineage, Mtime, Record, merge_histories};
     use crate::hash::entry_content_hash;
     use crate::time::second_resolution;
-    use crate::tombstone::TombstoneSet;
+    use crate::tombstone::{HistoryTombstone, RemovedVersions, TombstoneKind};
     use chrono::{TimeZone, Timelike, Utc};
     use keepass_core::model::{CustomField, Entry, EntryId, Timestamps};
     use proptest::prelude::*;
@@ -337,7 +337,7 @@ mod tests {
         local: &[Entry],
         remote: &[Entry],
         binaries: &[keepass_core::model::Binary],
-        tombstones: &TombstoneSet,
+        tombstones: &RemovedVersions,
     ) -> Vec<Entry> {
         let local_current = snapshot("local-current", at(2099, 1));
         let remote_current = snapshot("remote-current", at(2099, 1));
@@ -359,8 +359,16 @@ mod tests {
 
     /// Tests that exercise the pre-tombstone behaviour use this empty
     /// set — additive merge is recovered by passing it.
-    fn no_tombstones() -> TombstoneSet {
-        TombstoneSet::default()
+    fn removed<'a>(versions: impl IntoIterator<Item = &'a Entry>) -> RemovedVersions {
+        let tombstones: Vec<HistoryTombstone> = versions
+            .into_iter()
+            .map(|v| HistoryTombstone::of(v, &[], TombstoneKind::Removed))
+            .collect();
+        RemovedVersions::among(&tombstones)
+    }
+
+    fn no_tombstones() -> RemovedVersions {
+        RemovedVersions::default()
     }
 
     #[test]
@@ -535,8 +543,7 @@ mod tests {
     fn tombstoned_record_is_filtered_even_when_only_one_side_has_it() {
         let a = snapshot("keep", at(2026, 1));
         let b = snapshot("drop", at(2026, 2));
-        let b_identity = (b.times.last_modification_time, entry_content_hash(&b, &[]));
-        let tombstones = TombstoneSet::from_iter([b_identity]);
+        let tombstones = removed([&b]);
         let out = merge(&[a], &[b], &[], &tombstones);
         let titles: Vec<&str> = out.iter().map(|e| e.title.as_str()).collect();
         assert_eq!(titles, ["keep"]);
@@ -579,23 +586,10 @@ mod tests {
         // A tombstone issued against the ms-precise record must still
         // filter its whole-second twin (and vice-versa) — the
         // `tombstone_set` keys and the lookup both truncate to seconds.
-        use crate::tombstone::{HistoryTombstone, TombstoneReason, tombstone_set};
         let ms = snapshot("Five", at_secs(30, 123_000_000));
         let truncated = snapshot("Five", at_secs(30, 0));
         // Tombstone the ms-precise record; expect the truncated twin gone.
-        let tombstones = vec![HistoryTombstone {
-            mtime: ms.times.last_modification_time,
-            hash: crate::hash::entry_content_hash(&ms, &[]),
-            at: Utc.with_ymd_and_hms(2026, 1, 2, 0, 0, 0).unwrap(),
-            by: None,
-            reason: TombstoneReason::UserDelete,
-        }];
-        let out = merge(
-            std::slice::from_ref(&truncated),
-            &[],
-            &[],
-            &tombstone_set(&tombstones),
-        );
+        let out = merge(std::slice::from_ref(&truncated), &[], &[], &removed([&ms]));
         assert!(
             out.is_empty(),
             "tombstone on the ms-precise record must filter its second-truncated twin"
@@ -605,8 +599,7 @@ mod tests {
     #[test]
     fn tombstoned_record_present_on_both_sides_is_still_filtered() {
         let s = snapshot("drop", at(2026, 1));
-        let s_identity = (s.times.last_modification_time, entry_content_hash(&s, &[]));
-        let tombstones = TombstoneSet::from_iter([s_identity]);
+        let tombstones = removed([&s]);
         let out = merge(
             std::slice::from_ref(&s),
             std::slice::from_ref(&s),
@@ -624,12 +617,12 @@ mod tests {
     fn merge_by_scanning(
         local: Lineage<'_>,
         remote: Lineage<'_>,
-        tombstones: &TombstoneSet,
+        tombstones: &RemovedVersions,
     ) -> Vec<Entry> {
         fn records_in<'a>(
             side: Lineage<'a>,
             second: Mtime,
-            tombstones: &TombstoneSet,
+            tombstones: &RemovedVersions,
         ) -> Vec<Record<'a>> {
             let history = side.history.iter().map(|e| (e, true));
             let mut records: Vec<Record<'a>> = Vec::new();
@@ -638,7 +631,7 @@ mod tests {
                 if second_resolution(entry.times.last_modification_time) == second
                     && records.iter().all(|r| r.hash != hash)
                 {
-                    let emit = in_history && !tombstones.contains(&(second, hash));
+                    let emit = in_history && !tombstones.include(entry, hash, &[]);
                     records.push(Record { hash, entry, emit });
                 }
             }
@@ -701,13 +694,7 @@ mod tests {
             remote_current in any_snapshot(),
             tombstoned in prop::collection::vec(any_snapshot(), 0..4),
         ) {
-            let tombstones: TombstoneSet = tombstoned
-                .iter()
-                .map(|e| {
-                    let second = second_resolution(e.times.last_modification_time);
-                    (second, entry_content_hash(e, &[]))
-                })
-                .collect();
+            let tombstones = removed(&tombstoned);
             let local = Lineage {
                 history: &local_history,
                 current: &local_current,

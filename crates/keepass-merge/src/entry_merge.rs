@@ -804,7 +804,7 @@ pub(crate) fn find_common_ancestor<'a>(
     // that killed the (mtime, hash) compound-key fix candidate.
     if std::env::var_os("KEYS_DEBUG_LCA").is_some() {
         let dump = |tag: &str, lineage: &Lineage<'_>| {
-            let line = |m: Option<DateTime<Utc>>, h: [u8; 32], r: usize, atts: &str| {
+            let line = |m: Option<DateTime<Utc>>, h: &[u8], r: usize, atts: &str| {
                 eprintln!(
                     "LCA-DEBUG   {tag} rank={r} mtime={m:?} hash={:02x}{:02x}{:02x}{:02x} {atts}",
                     h[0], h[1], h[2], h[3],
@@ -813,10 +813,10 @@ pub(crate) fn find_common_ancestor<'a>(
             for v in &lineage.held {
                 let m = second_resolution(v.entry.times.last_modification_time);
                 let atts = format!("atts={}", v.entry.attachments.len());
-                line(m, v.hash, v.rank, &atts);
+                line(m, &v.hash, v.rank, &atts);
             }
             for ((m, h), rank) in &lineage.deleted {
-                line(*m, *h, *rank, "deleted");
+                line(*m, h, *rank, "deleted");
             }
         };
         eprintln!("LCA-DEBUG entry={}", local.id.0);
@@ -1328,7 +1328,7 @@ mod tests {
         find_common_ancestor, merge_entry,
     };
     use crate::conflict::{AttachmentDeltaKind, FieldDeltaKind};
-    use crate::tombstone::{TombstoneReason, add_history_tombstone};
+    use crate::tombstone::{TombstoneKind, add_history_tombstone};
     use chrono::{TimeZone, Utc};
     use keepass_core::model::{CustomField, Entry, EntryId, Timestamps};
     use proptest::prelude::*;
@@ -1464,8 +1464,7 @@ mod tests {
                     &mut scrubbed,
                     version,
                     &[],
-                    TombstoneReason::UserDelete,
-                    None,
+                    TombstoneKind::Removed,
                     Utc.with_ymd_and_hms(2027, 1, 1, 0, 0, 0).unwrap(),
                 )
                 .unwrap();

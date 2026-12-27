@@ -15,7 +15,7 @@ use crate::history_merge::{Lineage, merge_histories};
 use crate::or_set::{BothSlots, read_both_slots, settle_slot};
 use crate::time::{advance_only_max, conservative_edit_wins, later_wins, second_resolution};
 use crate::tombstone::{
-    HistoryTombstone, TOMBSTONE_CUSTOM_DATA_KEY, tombstone_set, union_history_tombstones,
+    RemovedVersions, TOMBSTONE_CUSTOM_DATA_KEY, TombstoneList, union_history_tombstones,
 };
 
 use super::in_local;
@@ -528,13 +528,13 @@ pub(super) fn build_merged_entry(
     // A list that doesn't parse reads as empty here and doesn't fail
     // the merge; the merged entry then keeps local's list as it was
     // (see `BothSlots::parsed`).
-    let tombstones: BothSlots<Vec<HistoryTombstone>> = read_both_slots(
+    let tombstones: BothSlots<TombstoneList> = read_both_slots(
         &local.custom_data,
         &remote.custom_data,
         TOMBSTONE_CUSTOM_DATA_KEY,
     );
-    let unioned_ts = union_history_tombstones(&tombstones.local, &tombstones.remote);
-    let ts_set = tombstone_set(&unioned_ts);
+    let unioned_ts = union_history_tombstones(&tombstones.local.0, &tombstones.remote.0);
+    let removed = RemovedVersions::among(&unioned_ts);
     let mut combined = merge_histories(
         Lineage {
             history: &local.history,
@@ -547,7 +547,7 @@ pub(super) fn build_merged_entry(
             current_binaries: remap.remote_binaries(),
         },
         local_binaries,
-        &ts_set,
+        &removed,
     );
     // Dedup the snapshot if a record at its mtime *and content* is
     // already present (avoids spurious duplication on a no-op merge).
@@ -562,13 +562,11 @@ pub(super) fn build_merged_entry(
     // carries the truncated one (or vice-versa). Exact-mtime comparison
     // missed that and pushed the snapshot alongside its twin — the
     // "history bloat" half of Bug A (see `the design notes`). The
-    // tombstone lookup uses the same resolution (`ts_set` is truncated
-    // by `tombstone_set`).
+    // tombstone lookup uses the same resolution (a tombstone names a version
+    // by its whole second).
     let snapshot_hash = entry_content_hash(&snapshot, local_binaries);
     let snapshot_mtime = second_resolution(snapshot.times.last_modification_time);
-    let snapshot_is_tombstoned = ts_set
-        .naming(&snapshot, snapshot_hash, local_binaries)
-        .is_some();
+    let snapshot_is_tombstoned = removed.include(&snapshot, snapshot_hash, local_binaries);
     let already_present = combined.iter().any(|h| {
         second_resolution(h.times.last_modification_time) == snapshot_mtime
             && entry_content_hash(h, local_binaries) == snapshot_hash
@@ -613,7 +611,7 @@ pub(super) fn build_merged_entry(
         &local.custom_data,
         TOMBSTONE_CUSTOM_DATA_KEY,
         tombstones.parsed,
-        &unioned_ts,
+        &TombstoneList(unioned_ts.clone()),
         unioned_ts.is_empty(),
     );
     merged
@@ -657,7 +655,7 @@ pub(super) fn union_history_tombstones_across_entries(
         let Some(&remote_entry) = remote_entries.get(&entry.id) else {
             continue;
         };
-        let tombstones: BothSlots<Vec<HistoryTombstone>> = read_both_slots(
+        let tombstones: BothSlots<TombstoneList> = read_both_slots(
             &entry.custom_data,
             &remote_entry.custom_data,
             TOMBSTONE_CUSTOM_DATA_KEY,
@@ -665,18 +663,18 @@ pub(super) fn union_history_tombstones_across_entries(
         // Skip the rewrite work entirely when neither side has any
         // tombstones — the overwhelmingly common case. Bare scan
         // cost only.
-        if tombstones.local.is_empty() && tombstones.remote.is_empty() {
+        if tombstones.local.0.is_empty() && tombstones.remote.0.is_empty() {
             continue;
         }
         let unioned =
-            crate::tombstone::union_history_tombstones(&tombstones.local, &tombstones.remote);
-        let ts_set = crate::tombstone::tombstone_set(&unioned);
+            crate::tombstone::union_history_tombstones(&tombstones.local.0, &tombstones.remote.0);
+        let removed = RemovedVersions::among(&unioned);
         // Filter local's history against the unioned set. Records
         // tombstoned on either side drop here. A content-hash mismatch
         // counts as "not in set".
         entry.history.retain(|h| {
             let hash = entry_content_hash(h, local_binaries);
-            ts_set.naming(h, hash, local_binaries).is_none()
+            !removed.include(h, hash, local_binaries)
         });
         // Write unioned tombstones back so downstream bucket logic
         // and future syncs see the merged set on local, unless a list
