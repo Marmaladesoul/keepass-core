@@ -11,9 +11,8 @@
 use chrono::{TimeZone, Utc};
 use keepass_core::model::{CustomDataItem, Entry, EntryId, GroupId, Timestamps, Vault};
 use keepass_merge::{
-    Classification, Granularity, HistoryTombstone, ParkConflictsConfig, Resolution,
-    TOMBSTONE_CUSTOM_DATA_KEY, TombstoneKind, add_history_tombstone, apply_merge,
-    apply_merge_park_conflicts, classify, merge, parse_tombstones, reconcile_history_tombstones,
+    HistoryTombstone, ParkConflictsConfig, Resolution, TOMBSTONE_CUSTOM_DATA_KEY, TombstoneKind,
+    add_history_tombstone, apply_merge, apply_merge_park_conflicts, merge, parse_tombstones,
 };
 use uuid::Uuid;
 
@@ -63,22 +62,6 @@ fn first_entry(v: &Vault) -> &Entry {
 
 fn first_entry_mut(v: &mut Vault) -> &mut Entry {
     v.root.entries.first_mut().expect("vault has no entries")
-}
-
-/// Build a standalone entry (no vault wrapper) with `current` as its
-/// live title and a history list. Used by the `reconcile_history_tombstones`
-/// tests, which exercise the per-entry peer-pull path directly.
-fn entry_with_history(id_byte: u8, history_records: &[(&str, (i32, u32, u32))]) -> Entry {
-    let mut e = entry_with_id(id_byte);
-    e.title = "current".into();
-    e.times = timestamps_at(2026, 5, 1);
-    for (title, mtime) in history_records {
-        let mut snap = entry_with_id(id_byte);
-        snap.title = (*title).into();
-        snap.times = timestamps_at(mtime.0, mtime.1, mtime.2);
-        e.history.push(snap);
-    }
-    e
 }
 
 fn history_titles(e: &Entry) -> Vec<&str> {
@@ -370,175 +353,6 @@ fn custom_data_key_is_the_documented_one() {
     assert!(
         key_present,
         "expected custom_data key {TOMBSTONE_CUSTOM_DATA_KEY:?}"
-    );
-}
-
-// ---------------------------------------------------------------------------
-// `reconcile_history_tombstones` — carries a peer's history deletions to an
-// entry whose conflict with that peer is held.
-// ---------------------------------------------------------------------------
-
-#[test]
-fn reconcile_propagates_peer_deletion_and_is_idempotent() {
-    // peer (the deleter): had [a, b, c], scrubbed b → history [a, c] + tombstone.
-    let mut peer = entry_with_history(
-        1,
-        &[
-            ("a", (2026, 1, 1)),
-            ("b", (2026, 2, 1)),
-            ("c", (2026, 3, 1)),
-        ],
-    );
-    let b_snap = peer
-        .history
-        .iter()
-        .find(|h| h.title == "b")
-        .cloned()
-        .unwrap();
-    add_history_tombstone(
-        &mut peer,
-        &b_snap,
-        &[],
-        TombstoneKind::Removed,
-        ts(2026, 5, 24),
-    )
-    .unwrap();
-    assert_eq!(history_titles(&peer), ["a", "c"]);
-
-    // local (unaware): still holds the full history, no tombstone.
-    let mut local = entry_with_history(
-        1,
-        &[
-            ("a", (2026, 1, 1)),
-            ("b", (2026, 2, 1)),
-            ("c", (2026, 3, 1)),
-        ],
-    );
-
-    let changed = reconcile_history_tombstones(&mut local, &peer, &[]).unwrap();
-    assert!(changed, "local must change: b pruned and tombstone adopted");
-    assert_eq!(
-        history_titles(&local),
-        ["a", "c"],
-        "the tombstoned record must be pruned from local history"
-    );
-    assert_eq!(
-        parse_tombstones(&local.custom_data).unwrap().len(),
-        1,
-        "the peer's tombstone must be adopted onto local"
-    );
-
-    // Idempotent: a second reconcile against the same peer is a no-op,
-    // which is what makes the real sync loop terminate.
-    let again = reconcile_history_tombstones(&mut local, &peer, &[]).unwrap();
-    assert!(!again, "second reconcile must report no change (loop-safe)");
-    assert_eq!(history_titles(&local), ["a", "c"]);
-}
-
-#[test]
-fn reconcile_unions_independent_deletions_symmetrically() {
-    // A and B each scrub a different record out of common history
-    // [a, b, c, d]: A deletes b, B deletes c. After a bidirectional
-    // reconcile both must agree on [a, d] with both tombstones.
-    let common = &[
-        ("a", (2026, 1, 1)),
-        ("b", (2026, 2, 1)),
-        ("c", (2026, 3, 1)),
-        ("d", (2026, 4, 1)),
-    ];
-    let mut a = entry_with_history(1, common);
-    let b_snap = a.history.iter().find(|h| h.title == "b").cloned().unwrap();
-    add_history_tombstone(
-        &mut a,
-        &b_snap,
-        &[],
-        TombstoneKind::Removed,
-        ts(2026, 5, 10),
-    )
-    .unwrap();
-    let mut b = entry_with_history(1, common);
-    let c_snap = b.history.iter().find(|h| h.title == "c").cloned().unwrap();
-    add_history_tombstone(
-        &mut b,
-        &c_snap,
-        &[],
-        TombstoneKind::Removed,
-        ts(2026, 5, 11),
-    )
-    .unwrap();
-
-    // Sync both directions.
-    reconcile_history_tombstones(&mut a, &b, &[]).unwrap(); // a learns c-deletion
-    reconcile_history_tombstones(&mut b, &a, &[]).unwrap(); // b learns b-deletion
-
-    assert_eq!(history_titles(&a), ["a", "d"]);
-    assert_eq!(history_titles(&b), ["a", "d"]);
-    assert_eq!(parse_tombstones(&a.custom_data).unwrap().len(), 2);
-    assert_eq!(parse_tombstones(&b.custom_data).unwrap().len(), 2);
-}
-
-/// The peer deleted a version this copy never held. Recording that would say
-/// this copy went through it, and against a third copy still on it, this
-/// one would seem to have changed its title back.
-#[test]
-fn reconcile_takes_no_tombstone_of_a_version_it_never_held() {
-    let base = entry_with_history(1, &[]);
-    let edited = |from: &Entry, day, title: &str, username: &str| {
-        let mut e = from.clone();
-        let mut old = from.clone();
-        old.history.clear();
-        old.custom_data.clear();
-        e.history.push(old);
-        e.title = title.into();
-        e.username = username.into();
-        e.times.last_modification_time = Some(ts(2026, 6, day));
-        e
-    };
-    let third = edited(&base, 1, "retitled", "");
-    let mut peer = edited(&third, 3, "retitled", "peer");
-    add_history_tombstone(
-        &mut peer,
-        &third,
-        &[],
-        TombstoneKind::Removed,
-        ts(2026, 6, 4),
-    )
-    .unwrap();
-    // Both renamed the user, so the conflict with the peer is held.
-    let mut local = edited(&base, 2, &base.title, "local");
-
-    let changed = reconcile_history_tombstones(&mut local, &peer, &[]).unwrap();
-    assert!(!changed, "local holds nothing the peer deleted");
-    match classify(&local, &third, &[], &[], Granularity::Field) {
-        Classification::AutoMerged { merged, .. } => {
-            assert_eq!((&*merged.title, &*merged.username), ("retitled", "local"));
-        }
-        other => panic!("expected AutoMerged, got {other:?}"),
-    }
-}
-
-#[test]
-fn reconcile_without_tombstones_is_a_noop() {
-    // The two sides differ in history depth but neither carries a
-    // tombstone. Depth divergence is legitimate (sync excludes history
-    // from the convergence digest); only a tombstone propagates a
-    // deletion — so reconcile must NOT resurrect or import peer-only
-    // records, and must report no change.
-    let mut local = entry_with_history(1, &[("a", (2026, 1, 1)), ("b", (2026, 2, 1))]);
-    let peer = entry_with_history(
-        1,
-        &[
-            ("a", (2026, 1, 1)),
-            ("b", (2026, 2, 1)),
-            ("c", (2026, 3, 1)),
-        ],
-    );
-    let changed = reconcile_history_tombstones(&mut local, &peer, &[]).unwrap();
-    assert!(!changed, "no tombstone on either side ⇒ no change");
-    assert_eq!(history_titles(&local), ["a", "b"]);
-    assert_eq!(
-        parse_tombstones(&local.custom_data).unwrap(),
-        [] as [keepass_merge::HistoryTombstone; 0]
     );
 }
 

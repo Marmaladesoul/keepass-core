@@ -5,8 +5,12 @@
 //! survives the merge. That's correct when nothing is ever deleted
 //! from history but defeats any user intent to actually delete a
 //! historical record. Tombstones are the missing primitive: an
-//! explicit "this `(mtime, hash)` is gone, do not resurrect it" signal
-//! that propagates as set-union via KDBX `<CustomData>`.
+//! explicit "this version is gone" signal that propagates as set-union
+//! via KDBX `<CustomData>`. One of a version someone deleted drops it from
+//! every copy; one of a version only trimmed to fit a history limit drops
+//! it from none ([`TombstoneKind`]). Both record that the entry went
+//! through the version, which tells a merge that a copy still on it is
+//! merely behind.
 //!
 //! Algorithm credit: kdbxweb's `addHistoryTombstone` / OR-set CRDT
 //! by Antelle (Dmitry Demidov, KeeWeb), commit `2b0140f` 2015-11-28,
@@ -31,7 +35,7 @@ use crate::or_set::{read_custom_data_slot, union_by_key, write_custom_data_slot}
 use crate::time::second_resolution;
 
 /// `<CustomData>` key under which the tombstone list lives on each entry,
-/// as a [`TombstoneList`].
+/// as a `TombstoneList`.
 pub const TOMBSTONE_CUSTOM_DATA_KEY: &str = "keys.history_tombstones.v2";
 
 /// Why a version left an entry's history, which decides what a copy that
@@ -382,109 +386,10 @@ pub fn as_old_version(entry: &Entry) -> Entry {
     version
 }
 
-/// Propagate history-record deletions from a peer copy of the same
-/// entry onto `entry`, in place, where the two copies' versions haven't
-/// been merged: an entry whose conflict is held. (Once they are,
-/// [`fold_entry_history`] carries the deletions and the history both.)
-///
-/// Only the tombstones of versions `entry` holds are taken from the peer.
-/// The others are of versions the peer went through and `entry` didn't,
-/// and a tombstone says that a lineage went through a version: it can make
-/// that version the common ancestor with a third copy, against which
-/// `entry` would seem to have undone it. They come with the peer's history
-/// once the conflict is settled.
-///
-/// Steps, all delegating to the canonical OR-set helpers so the two
-/// ingest paths can't drift on the CRDT:
-///
-/// 1. Union `entry`'s `keys.history_tombstones.v2` list with those of the
-///    peer's that name a version `entry` holds
-///    (`union_history_tombstones`).
-/// 2. Drop from `entry.history` every record either side deleted
-///    (`RemovedVersions`), but not one only trimmed.
-/// 3. Write the unioned set back to `entry.custom_data`
-///    (`None` last-modified — this is a pure merge step, no wall-clock).
-///
-/// `binaries` is the binary pool `entry.history` references (the local
-/// vault's pool), used to dereference attachment `ref_id`s for the
-/// content hash. Pass the same pool the records index into so the hash
-/// matches the one [`add_history_tombstone`] recorded.
-///
-/// Only `entry.history` and the tombstone slot of `entry.custom_data`
-/// are touched — the live entry's standard fields are never altered, so
-/// this is safe to run for *any* shared entry orthogonally to the
-/// field/icon/attachment reconcile (like the entry-location pass).
-///
-/// Returns `true` when `entry` changed — a record was pruned and/or the
-/// tombstone list grew. Callers persist only on `true`; a `false`
-/// return is the steady state that makes a sync loop terminate
-/// (idempotent once both sides agree).
-///
-/// # Errors
-///
-/// Returns [`TombstoneError::Parse`] if either side already carries a
-/// malformed `keys.history_tombstones.v2` value.
-pub fn reconcile_history_tombstones(
-    entry: &mut Entry,
-    peer: &Entry,
-    binaries: &[Binary],
-) -> Result<bool, TombstoneError> {
-    let local_ts = parse_tombstones(&entry.custom_data)?;
-    let peer_ts = parse_tombstones(&peer.custom_data)?;
-    // Fast path: nothing tombstoned on either side — the overwhelmingly
-    // common case. No history scan, no custom_data rewrite.
-    if local_ts.is_empty() && peer_ts.is_empty() {
-        return Ok(false);
-    }
-
-    let peer_set = tombstone_set(&peer_ts);
-    let held: HashSet<VersionIdentity> = entry
-        .history
-        .iter()
-        .chain(std::iter::once(&*entry))
-        .filter_map(|v| peer_set.naming(v, entry_content_hash(v, binaries), binaries))
-        .collect();
-    let peer_ts: Vec<HistoryTombstone> = peer_ts
-        .into_iter()
-        .filter(|t| held.contains(&t.identity()))
-        .collect();
-
-    let unioned = union_history_tombstones(&local_ts, &peer_ts);
-    let removed = RemovedVersions::among(&unioned);
-
-    // Prune local history records deleted on either side.
-    let before = entry.history.len();
-    entry
-        .history
-        .retain(|h| !removed.include(h, entry_content_hash(h, binaries), binaries));
-    let pruned = entry.history.len() != before;
-
-    // Did the tombstone list itself grow / change? Compare against the
-    // canonicalised local-only list (the same sort + dedup the union
-    // applies) so an idempotent re-run reports no change.
-    let local_canonical = union_history_tombstones(&local_ts, &[]);
-    let tombstones_changed = unioned != local_canonical;
-
-    write_tombstones_to_custom_data(&mut entry.custom_data, &unioned, None);
-    Ok(pruned || tombstones_changed)
-}
-
 /// Fold a peer copy's `<History>` into `entry`'s **losslessly** while
-/// honouring both sides' history tombstones — the post-conflict-resolution
-/// twin of [`reconcile_history_tombstones`].
-///
-/// [`reconcile_history_tombstones`] only *prunes* `entry.history` against the
-/// unioned tombstone set; it never *adds* the peer's records. That is right
-/// for the steady-state in-sync path, where two replicas may legitimately
-/// differ in plain history *depth* (a quota trim or a privacy delete narrows
-/// one side without the other having to grow). A conflict resolution is the
-/// opposite: a deliberate convergence event whose loser snapshot — the
-/// rejected value, an old, scrubbed-but-recoverable secret — is written into
-/// the resolver's history alone. If only the live value converges, that loser
-/// (and any pre-conflict snapshot unique to one side) lingers asymmetrically:
-/// present on one replica's `<History>`, absent on the other. This helper
-/// makes the resolved entry's history the set-union of both sides' (minus
-/// tombstones), so the two replicas converge on the same snapshot set.
+/// honouring both sides' history tombstones, once `entry` has taken in the
+/// peer's current version. Afterwards its history is both sides' (minus the
+/// deleted versions), so the two replicas converge on the same set.
 ///
 /// Steps, each delegating to the canonical primitives so the resolution-fold
 /// path can't drift from the auto-merge apply path's CRDT or its
@@ -508,8 +413,7 @@ pub fn reconcile_history_tombstones(
 ///
 /// Only `entry.history` and the tombstone slot of `entry.custom_data` are
 /// touched — the live entry's standard fields are never altered, so this runs
-/// orthogonally to the field/icon/attachment reconcile, like
-/// [`reconcile_history_tombstones`].
+/// orthogonally to the field/icon/attachment reconcile.
 ///
 /// Returns `true` when `entry` changed — a record was added, pruned or
 /// moved (the order is meaningful: see `merge_histories`), and/or the
