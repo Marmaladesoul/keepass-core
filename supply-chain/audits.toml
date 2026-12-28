@@ -19,6 +19,12 @@ criteria = "safe-to-deploy"
 delta = "0.4.44 -> 0.4.45"
 notes = "Published package diff reviewed; matches upstream chronotope/chrono at the v0.4.45 tag, same publisher. POSIX TZ offset parser now rejects hour 24; Android-only tzdata path lookup gains the APEX location. No build script, proc-macro, unsafe, FFI or dependency changes."
 
+[[audits.chrono]]
+who = "Marmalade Soul"
+criteria = "safe-to-deploy"
+delta = "0.4.45 -> 0.4.46"
+notes = "Reviewed published diff (one reviewer): deprecation notices, overflow/panic fixes in timezone-file and ISO-week handling, reversed day/week iterator fix, wider wasm cfgs. RFC 3339 parsing unchanged. No build script, unsafe or new dependencies; upstream cut no tag for this release, but every packaged file matches commit 99a1d562 on upstream main; same publisher."
+
 [[audits.flate2]]
 who = "Marmalade Soul"
 criteria = "safe-to-deploy"
@@ -64,14 +70,32 @@ notes = "Published package diff read in full; 328 of 332 files byte-identical to
 [[audits.serde]]
 who = "Marmalade Soul"
 criteria = "safe-to-deploy"
+delta = "1.0.228 -> 1.0.230"
+notes = "Two independent reviews of the published diff: MSRV raised to 1.71 and old-compiler cfgs removed from build.rs, which still only reads the rustc version and writes private.rs; flatten and untagged buffering unchanged; no new unsafe, dependencies, features or I/O; every packaged file matches the signed v1.0.230 tag; same publisher. Spans the yanked 1.0.229 (yanked for an MSRV/resolver problem, not security)."
+
+[[audits.serde]]
+who = "Marmalade Soul"
+criteria = "safe-to-deploy"
 delta = "1.0.229 -> 1.0.228"
 notes = "Two independent reviews of the published diff, read as 1.0.228 being the new code (1.0.229 was yanked upstream over an MSRV/resolver mismatch). The delta reverts the syn 3 port: syn 3 to 2 API renames, equivalent derive codegen refactors, and the build.rs MSRV cfg threshold moving from 71 to 61. No new unsafe, build-time I/O, process, network or opaque content; sources byte-identical to upstream tag v1.0.228 (a866b336), same publisher."
 
 [[audits.serde_core]]
 who = "Marmalade Soul"
 criteria = "safe-to-deploy"
+delta = "1.0.228 -> 1.0.230"
+notes = "Two independent reviews of the published diff: MSRV raised to 1.71 and old-compiler cfgs removed from build.rs, which still only reads the rustc version and writes private.rs; the same impls and error text; no new unsafe, dependencies, features or I/O; every packaged file matches the signed v1.0.230 tag; same publisher. Spans the yanked 1.0.229 (yanked for an MSRV/resolver problem, not security)."
+
+[[audits.serde_core]]
+who = "Marmalade Soul"
+criteria = "safe-to-deploy"
 delta = "1.0.229 -> 1.0.228"
 notes = "Two independent reviews of the published diff, read as 1.0.228 being the new code (1.0.229 was yanked upstream over an MSRV/resolver mismatch). The delta reverts the syn 3 port: syn 3 to 2 API renames, equivalent derive codegen refactors, and the build.rs MSRV cfg threshold moving from 71 to 61. No new unsafe, build-time I/O, process, network or opaque content; sources byte-identical to upstream tag v1.0.228 (a866b336), same publisher."
+
+[[audits.serde_derive]]
+who = "Marmalade Soul"
+criteria = "safe-to-deploy"
+delta = "1.0.228 -> 1.0.230"
+notes = "Two independent reviews of the published diff: proc-macro moves from syn 2 to syn 3; generated code equivalent by reading (some ? operators become explicit Err arms; bounds, field order, skips and defaults unchanged); no new unsafe, dependencies, features or I/O; every packaged file matches the signed v1.0.230 tag; same publisher. Spans the yanked 1.0.229 (yanked for an MSRV/resolver problem, not security)."
 
 [[audits.serde_derive]]
 who = "Marmalade Soul"
